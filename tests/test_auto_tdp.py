@@ -436,7 +436,7 @@ def test_low_fps_recovers_even_when_secondary_signals_look_like_low_demand():
 
     assert (hitch.setpoint, hitch.reason) == (20, "fps_dip")
     # A 28 FPS deficit is sized from the deficit, not a fixed two watts.
-    assert (result.setpoint, result.state, result.changed) == (26, "recovering", True)
+    assert (result.setpoint, result.state, result.changed) == (28, "recovering", True)
     assert result.reason == "fps_below_target"
 
 
@@ -448,7 +448,7 @@ def test_qualified_load_collapse_recovers_for_a_low_fps_sample():
     menu = step(control, fps=20, gpu=8, after=1)
 
     assert (first.setpoint, first.reason) == (20, "fps_dip")
-    assert (menu.setpoint, menu.state, menu.changed) == (26, "recovering", True)
+    assert (menu.setpoint, menu.state, menu.changed) == (28, "recovering", True)
     assert menu.reason == "fps_below_target"
 
 
@@ -850,12 +850,12 @@ def test_rise_budget_stops_hitch_ratcheting():
     control = controller(initial=20, maximum=35, target=40, warmup_s=0)
 
     step(control, fps=30, gpu=70)
-    assert step(control, fps=30, gpu=70, after=2).setpoint == 26
+    assert step(control, fps=30, gpu=70, after=2).setpoint == 27
     step(control, fps=40, gpu=70, after=2)
     step(control, fps=30, gpu=70, after=2)
     blocked = step(control, fps=30, gpu=70, after=2)
 
-    assert (blocked.setpoint, blocked.reason) == (26, "rise_budget")
+    assert (blocked.setpoint, blocked.reason) == (27, "rise_budget")
 
 
 def test_rise_budget_extends_after_a_sustained_deficit():
@@ -881,7 +881,7 @@ def test_unreachable_fps_target_falls_back_instead_of_ramping_to_max():
     for index in range(8):
         decisions.append(step(control, fps=60.0, gpu=70, after=0 if index == 0 else 4))
 
-    assert max(decision.setpoint for decision in decisions) == 27
+    assert max(decision.setpoint for decision in decisions) == 16
     assert decisions[-1].reason == "fps_plateau"
     assert control.setpoint == 9
     assert all(decision.setpoint < 75 for decision in decisions)
@@ -931,7 +931,7 @@ def test_retarget_up_raises_immediately_from_the_live_fps():
     decision = control.retarget(100)
 
     assert decision.target_fps == 100
-    assert decision.setpoint == 11
+    assert decision.setpoint == 7
     assert decision.state == "recovering"
     assert decision.changed is True
     assert decision.reason == "fps_below_target"
@@ -970,7 +970,7 @@ def test_plateau_resumes_when_fps_falls_below_the_held_level():
     raised = step(control, fps=52.0, gpu=70, after=4)
 
     assert resumed.setpoint == 9
-    assert raised.setpoint == 15
+    assert raised.setpoint == 13
     assert raised.reason == "fps_below_target"
 
 

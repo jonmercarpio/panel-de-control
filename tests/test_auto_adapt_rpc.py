@@ -1375,7 +1375,7 @@ def test_target_edit_retargets_the_live_controller_and_raises_immediately(Plugin
     assert p._auto_controller is controller
     assert controller.target_fps == 100
     assert p._auto_context[1] == 100
-    assert p._auto_setpoint == 11
+    assert p._auto_setpoint == 7
     assert p._auto_seed_source == "current"
 
 

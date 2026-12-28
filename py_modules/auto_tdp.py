@@ -94,6 +94,8 @@ class AutoTdpController:
         stale_recovery_gpu=90.0,
         recovery_interval_s=2.0,
         rise_interval_s=6.0,
+        rise_max_step_w=8,
+        rise_watts_per_fps=0.25,
         stale_progress_s=11.0,
     ):
         self.min_w = int(min_w)
@@ -125,6 +127,8 @@ class AutoTdpController:
         self._stale_recovery_gpu = max(0.0, float(stale_recovery_gpu))
         self._recovery_interval_s = max(0.0, float(recovery_interval_s))
         self._rise_interval_s = max(0.0, float(rise_interval_s))
+        self._rise_max_step_w = max(1, int(rise_max_step_w))
+        self._rise_watts_per_fps = max(0.01, float(rise_watts_per_fps))
         # A deficit this large is real under-powering, not a transient hitch: react on
         # the first sample. Anything smaller must persist across the last three samples.
         self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
@@ -148,7 +152,7 @@ class AutoTdpController:
         self._probe_failures = 0
         self._probe_floor_w = None
         self._rise_base = self.setpoint
-        self._rise_budget_w = 6
+        self._rise_budget_w = max(6, self._rise_max_step_w)
         # A target above the game's real FPS ceiling (frame cap, display, engine)
         # looks like an endless deficit. Remember whether extra watts actually moved
         # FPS; after repeated no-gain rises, fall back to the lowest setpoint that
@@ -341,11 +345,15 @@ class AutoTdpController:
         return self._result("paused", reason, previous)
 
     def _rise_step(self, deficit):
-        """Size a rise from the deficit: a sustained shortfall of 14 FPS needs
-        roughly 6 W at a conservative 1.25 FPS per watt, not fourteen ticks."""
+        """Size a rise by the current watts-per-FPS ratio instead of a fixed jump."""
         if deficit < self._urgent_deficit_fps:
             return 1
-        return max(2, min(6, math.ceil(deficit / 1.25)))
+        if self.fps is not None and self.fps > 0 and self.setpoint > 0:
+            watts_per_fps = self.setpoint / self.fps
+        else:
+            watts_per_fps = self._rise_watts_per_fps
+        wanted = math.ceil(deficit * watts_per_fps)
+        return max(2, min(self._rise_max_step_w, wanted))
 
     def _recover(self, previous, now, reason="fps_below_target", step=2):
         self._reset_stability()
