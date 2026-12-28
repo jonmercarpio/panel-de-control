@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.110.4](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.3...panel-de-control-v0.110.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **auto-tdp:** scale power rises by the live watts-per-FPS ratio ([e345109](https://github.com/jonmercarpio/panel-de-control/commit/e345109613ea63d111d44a4e51be6e5ae9edf577))
+
 ## [0.110.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.2...panel-de-control-v0.110.3) (2026-12-28)
 
 
