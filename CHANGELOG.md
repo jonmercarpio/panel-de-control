@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.110.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.0...panel-de-control-v0.110.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **auto-tdp:** only probe down with FPS headroom above target ([aad8bba](https://github.com/jonmercarpio/panel-de-control/commit/aad8bba9bc40a8a833167ab4dd61725c83b1dcbf))
+
 ## [0.110.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.3...panel-de-control-v0.110.0) (2026-12-28)
 
 
