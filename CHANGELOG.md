@@ -3,9 +3,29 @@
 ## [0.110.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.1...panel-de-control-v0.110.2) (2026-12-28)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** restore downward probing for battery savings ([9396809](https://github.com/jonmercarpio/panel-de-control/commit/9396809f3320ba0f1e6710275a428fcb60ff6ff1))
+* **auto‑tdp:** restaura el sondeo descendente para ahorrar batería.
+
+### English
+
+* **auto-tdp:** restore downward probing for battery savings.
+
+### Italiano
+
+* **auto-tdp:** ripristina il sondaggio verso il basso per risparmiare batteria.
+
+### Deutsch
+
+* **auto-tdp:** stellt die Abwärtssondierung zur Batterieeinsparung wieder her.
+
+### Português (Brasil)
+
+* **auto-tdp:** restaura a sondagem descendente para economizar bateria.
+
+### Français
+
+* **auto-tdp:** rétablit la sonde descendante pour économiser la batterie.
 
 ## [0.110.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.0...panel-de-control-v0.110.1) (2026-12-28)
 
