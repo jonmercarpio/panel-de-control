@@ -172,6 +172,7 @@ def test_xe_signal_lets_auto_tdp_leave_qualification_and_probe_down(tmp_path):
         stable_s=1,
         qualification_s=0,
         low_load_qualification_s=0,
+        probe_headroom_pct=0.0,
     )
 
     waiting = controller.step(

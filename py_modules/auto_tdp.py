@@ -85,6 +85,7 @@ class AutoTdpController:
         settle_s=6.0,
         cooldown_s=12.0,
         probe_cooldown_s=None,
+        probe_headroom_pct=0.03,
         qualification_s=8.0,
         qualification_gpu=35.0,
         low_load_qualification_s=12.0,
@@ -113,6 +114,7 @@ class AutoTdpController:
             if probe_cooldown_s is None
             else max(0.0, float(probe_cooldown_s))
         )
+        self._probe_headroom_pct = max(0.0, float(probe_headroom_pct))
         self._qualification_s = max(0.0, float(qualification_s))
         self._qualification_gpu = max(0.0, float(qualification_gpu))
         self._low_load_qualification_s = max(
@@ -655,7 +657,7 @@ class AutoTdpController:
         if now < self._cooldown_until:
             return self._result("holding", "cooldown", previous)
 
-        self._fps_window.append((now, min(self.fps, float(self.target_fps))))
+        self._fps_window.append((now, self.fps))
         window_s = (
             max(self._stable_s, self._stale_progress_s)
             if bridged_stale
@@ -663,7 +665,8 @@ class AutoTdpController:
         )
         while self._fps_window and now - self._fps_window[0][0] > window_s:
             self._fps_window.popleft()
-        values = [sample for _at, sample in self._fps_window]
+        raw_values = [sample for _at, sample in self._fps_window]
+        values = [min(sample, float(self.target_fps)) for sample in raw_values]
         # Tolerances scale with the target: 2 FPS of cap jitter is noise at 40 Hz and
         # unavoidable at 120 Hz, so a fixed band would block probing on fast displays.
         low_tolerance = max(0.5, self.target_fps * 0.02)
@@ -690,6 +693,12 @@ class AutoTdpController:
         )
         if not stable:
             return self._result("holding", "building_stability", previous)
+
+        if self._probe_headroom_pct > 0:
+            headroom = max(1.0, self.target_fps * self._probe_headroom_pct)
+            raw_median = sorted(raw_values)[len(raw_values) // 2]
+            if raw_median < self.target_fps + headroom:
+                return self._result("holding", "at_target", previous)
 
         self._reset_stability()
         if self.setpoint <= self.min_w:
