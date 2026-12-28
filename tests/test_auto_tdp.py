@@ -27,7 +27,6 @@ def controller(initial=15, minimum=5, maximum=35, target=40, **timing):
         settle_s=timing.get("settle_s", 8),
         cooldown_s=timing.get("cooldown_s", 30),
         probe_cooldown_s=timing.get("probe_cooldown_s"),
-        probe_headroom_pct=timing.get("probe_headroom_pct", 0.0),
         qualification_s=timing.get("qualification_s", 0),
         low_load_qualification_s=timing.get("low_load_qualification_s", 60),
     )
@@ -116,7 +115,6 @@ def test_default_low_demand_cadence_reaches_first_probe_in_twenty_four_seconds()
         max_w=15,
         target_fps=60,
         clock=clock,
-        probe_headroom_pct=0.0,
     )
 
     control.step(fps=60, signal_reason="ok", gpu_busy=8)
@@ -887,26 +885,6 @@ def test_unreachable_fps_target_falls_back_instead_of_ramping_to_max():
     assert decisions[-1].reason == "fps_plateau"
     assert control.setpoint == 9
     assert all(decision.setpoint < 75 for decision in decisions)
-
-
-def test_probe_waits_for_meaningful_fps_headroom_above_target():
-    control = controller(
-        initial=9,
-        minimum=5,
-        maximum=75,
-        target=80,
-        warmup_s=0,
-        stable_s=1,
-        probe_headroom_pct=0.03,
-    )
-
-    step(control, fps=80.0, gpu=70)
-    at_target = step(control, fps=80.0, gpu=70, after=1)
-    step(control, fps=90.0, gpu=70, after=2)
-    probe = step(control, fps=90.0, gpu=70, after=1)
-
-    assert (at_target.setpoint, at_target.reason) == (9, "at_target")
-    assert (probe.setpoint, probe.reason) == (8, "probe_down")
 
 
 def test_adopt_setpoint_clamps_and_resets_rise_floor():

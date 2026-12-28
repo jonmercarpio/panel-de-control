@@ -219,7 +219,7 @@ def test_loop_never_persists_its_dynamic_drop(Plugin, monkeypatch):
     p._init()
     p._current_appid = "g"
     p._tdp_profiles.set_pl1("game", 22, appid="g")
-    reads = [{"fps": 45, "gpu_busy": 70, "watts": 20} for _ in range(12)]
+    reads = [{"fps": 40, "gpu_busy": 70, "watts": 20} for _ in range(12)]
     _run_loop_ticks(p, reads, monkeypatch)
     assert p._auto_setpoint == 20
     assert p._tdp_profiles.effective("g")["pl1"] == 22
@@ -303,7 +303,7 @@ def test_unconfirmed_probe_is_rolled_back_and_never_learned(
     p._tdp_backend.set_levels = set_levels
     learned = []
     p._auto_learning.record = lambda *_args, **_kwargs: learned.append(True)
-    reads = [{"fps": 45, "gpu_busy": 80, "watts": 18} for _ in range(6)]
+    reads = [{"fps": 40, "gpu_busy": 80, "watts": 18} for _ in range(6)]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
@@ -342,7 +342,7 @@ def test_loop_does_not_learn_probe_before_protected_cooldown_finishes(
         "AutoTdpController",
         long_cooldown,
     )
-    reads = [{"fps": 45, "gpu_busy": 80, "watts": 18} for _ in range(10)]
+    reads = [{"fps": 40, "gpu_busy": 80, "watts": 18} for _ in range(10)]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
@@ -372,7 +372,7 @@ def test_failed_hardware_rollback_keeps_retry_aimed_at_safe_setpoint(
 
     p._tdp_backend.set_levels = set_levels
     reads = [
-        {"fps": 45, "gpu_busy": 80, "watts": 6} for _ in range(8)
+        {"fps": 40, "gpu_busy": 80, "watts": 6} for _ in range(8)
     ] + [{"fps": 39, "gpu_busy": 80, "watts": 5}]
 
     _run_loop_ticks(p, reads, monkeypatch)
