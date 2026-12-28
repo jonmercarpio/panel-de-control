@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.109.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.0...panel-de-control-v0.109.1) (2026-12-28)
+
+
+### Español
+
+* **auto‑tdp:** deja de subir vatios cuando más potencia no mejora los FPS.
+* **steam:** retira un límite de FPS inferior cuando el objetivo de Auto‑TDP es mayor.
+
+### English
+
+* **auto-tdp:** stop raising watts when extra power does not improve FPS.
+* **steam:** release a lower FPS limit when the Auto-TDP target is higher.
+
+### Italiano
+
+* **auto-tdp:** smette di aumentare i watt quando più potenza non migliora gli FPS.
+* **steam:** rimuove un limite di FPS inferiore quando l'obiettivo Auto-TDP è più alto.
+
+### Deutsch
+
+* **auto-tdp:** erhöht die Watt nicht weiter, wenn mehr Leistung die FPS nicht verbessert.
+* **steam:** entfernt ein niedrigeres FPS-Limit, wenn das Auto-TDP-Ziel höher liegt.
+
+### Português (Brasil)
+
+* **auto-tdp:** para de aumentar os watts quando mais potência não melhora os FPS.
+* **steam:** remove um limite de FPS menor quando a meta do Auto-TDP é maior.
+
+### Français
+
+* **auto-tdp:** cesse d'augmenter les watts lorsque plus de puissance n'améliore pas les FPS.
+* **steam:** retire une limite de FPS inférieure lorsque la cible Auto-TDP est plus élevée.
+
 ## [0.109.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.108.0...panel-de-control-v0.109.0) (2026-12-28)
 
 
