@@ -7318,7 +7318,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def _auto_loop(self) -> None:
         while True:
             try:
-                await asyncio.sleep(2)
+                # Poll twice as often while a game owns a controller so load
+                # drops and probe rollbacks recover in 1-2s instead of 2-4s.
+                await asyncio.sleep(1 if self._auto_controller is not None else 2)
                 self._offer_pdc_refresh()
                 await self._measured_power_tick()
                 await self._auto_tick()
