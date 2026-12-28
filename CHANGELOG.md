@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.110.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.1...panel-de-control-v0.110.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **auto-tdp:** restore downward probing for battery savings ([9396809](https://github.com/jonmercarpio/panel-de-control/commit/9396809f3320ba0f1e6710275a428fcb60ff6ff1))
+
 ## [0.110.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.0...panel-de-control-v0.110.1) (2026-12-28)
 
 
