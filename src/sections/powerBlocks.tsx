@@ -11,7 +11,6 @@ import { DesktopPowerCard, DesktopPowerRecoveryCard } from "../components/Deskto
 import { TdpWattsControl } from "../components/TdpWattsControl";
 import { SteamPerformanceCard } from "../components/SteamPerformanceCard";
 import { useDevice } from "../system/useDevice";
-import { useFpsCap } from "../steam/useFpsCap";
 
 const TdpCoreBlock: FC = () => {
   const c = usePotencia();
@@ -81,14 +80,8 @@ const AutoTdpBlock: FC = () => {
     autoTdpEnabled,
     monitorOnly,
   } = usePotencia();
-  const view = tdp ? resolveAutoView(tdp, power, scope, Boolean(game)) : null;
-  const fpsCap = useFpsCap(
-    scope,
-    game?.liveAppid ?? null,
-    view?.config.target_fps ?? 0,
-    Boolean(view?.config.enabled) && !monitorOnly,
-  );
-  if (monitorOnly || !autoTdpEnabled || !tdp || !view) return null;
+  if (monitorOnly || !autoTdpEnabled || !tdp) return null;
+  const view = resolveAutoView(tdp, power, scope, Boolean(game));
   return (
     <AutoTdpCard
       config={view.config}
@@ -104,7 +97,6 @@ const AutoTdpBlock: FC = () => {
       onInitialTdp={onAutoInitialTdp}
       onMinTdp={onAutoMinTdp}
       onMaxTdp={onAutoMaxTdp}
-      fpsCap={fpsCap}
       unit={tdp.unit}
     />
   );

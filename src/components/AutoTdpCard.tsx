@@ -3,7 +3,6 @@ import { PanelSectionRow, SliderField, ToggleField } from "@decky/ui";
 import { LuGauge, LuTarget } from "react-icons/lu";
 
 import { AutoTdpConfig, AutoTdpLive, TdpLimits, TdpScope } from "../api";
-import type { FpsCapSurface } from "../steam/useFpsCap";
 import { useI18n } from "../i18n";
 import { theme } from "../theme";
 import { themeSizeOverride } from "../system/themeTokens";
@@ -27,7 +26,6 @@ interface Props {
   onInitialTdp: (watts: number) => void;
   onMinTdp: (watts: number) => void;
   onMaxTdp: (watts: number) => void;
-  fpsCap?: FpsCapSurface;
   unit?: PowerUnit;
 }
 
@@ -81,7 +79,6 @@ export const AutoTdpCard: FC<Props> = ({
   onInitialTdp,
   onMinTdp,
   onMaxTdp,
-  fpsCap,
   unit = "W",
 }) => {
   const { t } = useI18n();
@@ -105,20 +102,6 @@ export const AutoTdpCard: FC<Props> = ({
   const range = effectiveAutoRange(config, limits, onAc);
   const constrained = range.min !== selectedMin || range.max !== selectedMax;
   const initialTdp = Math.max(range.min, Math.min(config.initial_tdp, range.max));
-  const suggestedCap = fpsCap?.suggested ?? targetFps;
-  const capDescription = fpsCap && !fpsCap.available
-    ? t(fpsCap.scopeMismatch ? "tdp.auto.cap.profile" : "tdp.auto.cap.unavailable")
-    : fpsCap?.failed
-    ? t("tdp.auto.cap.failed")
-    : fpsCap?.requiresGameProfile
-    ? t("tdp.auto.cap.profile.enable", { fps: suggestedCap })
-    : fpsCap?.capped
-    ? fpsCap.value !== null && fpsCap.value > 0 && fpsCap.value < targetFps
-      ? t("tdp.auto.cap.below", { fps: fpsCap.value })
-      : fpsCap.value === targetFps
-        ? t("tdp.auto.cap.follow")
-        : t("tdp.auto.cap.current", { fps: fpsCap?.value ?? targetFps })
-    : t("tdp.auto.cap.hint", { fps: suggestedCap });
   const shownFps = live?.fps == null ? null : Math.round(live.fps);
   const menuPaused = live?.state === "paused" && (
     live.reason === "ui_active"
@@ -199,17 +182,6 @@ export const AutoTdpCard: FC<Props> = ({
                 bottomSeparator="none"
               />
             </div>
-
-            {fpsCap && (
-              <ToggleField
-                label={t("tdp.auto.cap.label")}
-                description={capDescription}
-                checked={fpsCap.available && fpsCap.enabled}
-                disabled={fpsCap.busy || !fpsCap.available || fpsCap.scopeMismatch}
-                onChange={fpsCap.toggle}
-                bottomSeparator="none"
-              />
-            )}
 
             <div style={{
               minWidth: 0,
