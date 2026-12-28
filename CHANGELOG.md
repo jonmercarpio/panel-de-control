@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.109.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.1...panel-de-control-v0.109.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **auto-tdp:** make the Steam FPS cap opt-in ([874179c](https://github.com/jonmercarpio/panel-de-control/commit/874179c987dfb0728784953e15cbe3d3995b922e))
+
 ## [0.109.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.0...panel-de-control-v0.109.1) (2026-12-28)
 
 
