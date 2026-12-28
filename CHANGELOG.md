@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.110.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.2...panel-de-control-v0.110.3) (2026-12-28)
+
+
+### Español
+
+* **auto‑tdp:** sondea los juegos activos el doble de rápido.
+
+### English
+
+* **auto-tdp:** poll active games twice as often.
+
+### Italiano
+
+* **auto-tdp:** interroga i giochi attivi il doppio più spesso.
+
+### Deutsch
+
+* **auto-tdp:** fragt aktive Spiele doppelt so oft ab.
+
+### Português (Brasil)
+
+* **auto-tdp:** consulta jogos ativos com o dobro da frequência.
+
+### Français
+
+* **auto-tdp:** interroge les jeux actifs deux fois plus souvent.
+
 ## [0.110.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.1...panel-de-control-v0.110.2) (2026-12-28)
 
 
