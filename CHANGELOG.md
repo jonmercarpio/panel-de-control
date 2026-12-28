@@ -3,9 +3,29 @@
 ## [0.109.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.2...panel-de-control-v0.109.3) (2026-12-28)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** remove automatic Steam FPS cap management ([c848834](https://github.com/jonmercarpio/panel-de-control/commit/c848834f60b1772e2292e92d9f6d96c71791b161))
+* **auto‑tdp:** se elimina la gestión automática del límite de FPS de Steam.
+
+### English
+
+* **auto-tdp:** remove automatic Steam FPS limit management.
+
+### Italiano
+
+* **auto-tdp:** rimossa la gestione automatica del limite FPS di Steam.
+
+### Deutsch
+
+* **auto-tdp:** Die automatische Verwaltung des Steam-FPS-Limits wurde entfernt.
+
+### Português (Brasil)
+
+* **auto-tdp:** remove a gestão automática do limite de FPS do Steam.
+
+### Français
+
+* **auto-tdp:** suppression de la gestion automatique de la limite de FPS de Steam.
 
 ## [0.109.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.1...panel-de-control-v0.109.2) (2026-12-28)
 
