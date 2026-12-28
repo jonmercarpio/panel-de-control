@@ -43,6 +43,10 @@ const cap = (value: number) => ({
   capped: true,
 });
 
+const optIn = (scope = "game", id = 42) => {
+  window.localStorage.setItem(`pdc.fpsCap.${scope}.${id}`, "on");
+};
+
 beforeEach(() => {
   vi.useFakeTimers();
   window.localStorage.clear();
@@ -72,6 +76,7 @@ describe("useFpsCap", () => {
   });
 
   it("follows a target change when the cap was aligned to the old target", async () => {
+    optIn();
     const { rerender } = renderHook(
       ({ target }: { target: number }) => useFpsCap("game", 42, target, true),
       { initialProps: { target: 60 } },
@@ -88,6 +93,7 @@ describe("useFpsCap", () => {
   });
 
   it("keeps following after the cap rounded up to an available option", async () => {
+    optIn();
     settings.fromControls.mockReturnValue({
       ...cap(80),
       options: [60, 76, 80, 90],
@@ -108,6 +114,7 @@ describe("useFpsCap", () => {
   });
 
   it("survives a profile refresh during the debounce", async () => {
+    optIn();
     let onChange: (() => void) | null = null;
     runtime.subscribe.mockImplementation((callback: () => void) => {
       onChange = callback;
@@ -134,6 +141,7 @@ describe("useFpsCap", () => {
   });
 
   it("releases a lower cap when no option can reach the target", async () => {
+    optIn();
     settings.fromControls.mockReturnValue({
       ...cap(60),
       options: [30, 60, 0],
@@ -150,6 +158,7 @@ describe("useFpsCap", () => {
   });
 
   it("aligns a cap that drifted from the target", async () => {
+    optIn();
     settings.fromControls.mockReturnValue(cap(30));
     const { rerender } = renderHook(
       ({ target }: { target: number }) => useFpsCap("game", 42, target, true),
@@ -192,7 +201,20 @@ describe("useFpsCap", () => {
     expect(result.current.requiresGameProfile).toBe(true);
   });
 
-  it("applies the cap by default on mount", async () => {
+  it("does not apply the cap unless the player opts in", async () => {
+    settings.fromControls.mockReturnValue({ ...cap(0), capped: false });
+    const { result } = renderHook(() => useFpsCap("game", 42, 60, true));
+
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+
+    expect(result.current.enabled).toBe(false);
+    expect(settings.apply).not.toHaveBeenCalled();
+  });
+
+  it("applies the cap after the player opts in", async () => {
+    optIn();
     settings.fromControls.mockReturnValue({ ...cap(0), capped: false });
     renderHook(() => useFpsCap("game", 42, 60, true));
 
@@ -206,7 +228,6 @@ describe("useFpsCap", () => {
   });
 
   it("respects a stored off preference", async () => {
-    window.localStorage.setItem("pdc.fpsCap.game.42", "off");
     settings.fromControls.mockReturnValue({ ...cap(0), capped: false });
     renderHook(() => useFpsCap("game", 42, 60, true));
 

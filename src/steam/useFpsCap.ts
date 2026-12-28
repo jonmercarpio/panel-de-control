@@ -22,9 +22,9 @@ const POLL_MS = 2000;
 
 function readPref(key: string): boolean {
   try {
-    return window.localStorage.getItem(key) !== "off";
+    return window.localStorage.getItem(key) === "on";
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -39,7 +39,7 @@ const PROFILE_WAIT_MS = 100;
 const PROFILE_WAIT_TRIES = 20;
 
 export interface FpsCapSurface extends FpsCapState {
-  /** The player wants the cap managed here (on by default). */
+  /** The player opted in to cap management here (off by default). */
   enabled: boolean;
   /** The limit the toggle would apply now (the target, or the next Steam option). */
   suggested: number | null;
@@ -168,10 +168,10 @@ export function useFpsCap(
 
   const pendingKey = useRef<string | null>(null);
 
-  // One sync path: the cap is managed by default. A target change, a new
-  // session or any drift schedules a single debounced write. A profile poll
-  // with the same state neither cancels it nor queues a second one, so the
-  // timer cannot be starved and a slider drag writes only once.
+  // One sync path: once the player opts in, a target change, a new session or
+  // any drift schedules a single debounced write. A profile poll with the same
+  // state neither cancels it nor queues a second one, so the timer cannot be
+  // starved and a slider drag writes only once.
   useEffect(() => {
     if (!active || !wanted || busy || scopeMismatch) return;
     if (!state.available) return;
