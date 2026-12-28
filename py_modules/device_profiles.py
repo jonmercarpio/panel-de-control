@@ -269,7 +269,7 @@ DEVICE_TABLE = (
     DeviceProfile("gpd_win5", "GPD Win 5", "AMD Ryzen AI Max 385", "amd",
                   5, 25, 55, 55, match_names=("G1618-05",), experimental=True,
                   tdp_presets=(15, 30, 50, 50), cooler_max=75,
-                  measured_floor_w=25.0),
+                  measured_floor_w=25.0, display_refresh_hz=120),
     DeviceProfile("gpd_win_max_2", "GPD Win Max 2", "AMD Ryzen 7 8840U", "amd",
                   5, 20, 35, 35, match_names=("G1619-05",), experimental=True,
                   tdp_presets=(12, 22, 32, 32)),
