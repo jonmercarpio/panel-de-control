@@ -133,6 +133,22 @@ describe("useFpsCap", () => {
     );
   });
 
+  it("releases a lower cap when no option can reach the target", async () => {
+    settings.fromControls.mockReturnValue({
+      ...cap(60),
+      options: [30, 60, 0],
+    });
+    renderHook(() => useFpsCap("game", 42, 70, true));
+
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+
+    expect(settings.apply).toHaveBeenCalledWith(
+      expect.objectContaining({ enabled: true, targetFps: 70 }),
+    );
+  });
+
   it("aligns a cap that drifted from the target", async () => {
     settings.fromControls.mockReturnValue(cap(30));
     const { rerender } = renderHook(

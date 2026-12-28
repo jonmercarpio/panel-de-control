@@ -163,7 +163,15 @@ export async function applyFpsCap(
 
     if (state.path === "legacy") {
       const value = fpsCapValue(targetFps, state.options);
-      if (value === null) return { status: "unsupported" };
+      if (value === null) {
+        if (state.capped && state.value !== null && state.value > 0 && state.value < targetFps) {
+          await record("legacyFrameRate", 0);
+          const status = await write("legacyFrameRate", 0);
+          recordSteamPerformanceDiagnostic("fps_cap", { status, enabled: false, reason: "target_above_options" });
+          return { status, value: 0 };
+        }
+        return { status: "unsupported" };
+      }
       await record("legacyFrameRate", value);
       const status = await write("legacyFrameRate", value);
       recordSteamPerformanceDiagnostic("fps_cap", { status, enabled: true, value });
@@ -176,7 +184,15 @@ export async function applyFpsCap(
       state = fpsCapFromControls(readPerformanceSettings(deps));
     }
     const value = fpsCapValue(targetFps, state.options);
-    if (value === null) return { status: "unsupported" };
+    if (value === null) {
+      if (state.capped && state.value !== null && state.value > 0 && state.value < targetFps) {
+        await record("disableFrameLimit", true);
+        const status = await write("disableFrameLimit", true);
+        recordSteamPerformanceDiagnostic("fps_cap", { status, enabled: false, reason: "target_above_options" });
+        return { status, value: null };
+      }
+      return { status: "unsupported" };
+    }
     await record("appFrameRate", value);
     const status = await write("appFrameRate", value);
     recordSteamPerformanceDiagnostic("fps_cap", { status, enabled: true, value });

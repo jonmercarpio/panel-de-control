@@ -110,11 +110,29 @@ describe("applyFpsCap", () => {
     expect(write).toHaveBeenNthCalledWith(2, {}, { scope: "game", runningGameId: 42 }, "appFrameRate", 40);
   });
 
-  it("reports unsupported when no option can hold the target", async () => {
-    read.mockReturnValue(legacy(30, [15, 30, 0]) as never);
+  it("reports unsupported when no option can hold the target and nothing is capped", async () => {
+    read.mockReturnValue(legacy(0, [15, 30, 0]) as never);
 
     expect(await applyFpsCap({ ...optionsFor, targetFps: 90 })).toEqual({ status: "unsupported" });
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("releases a stale lower limit when no option can reach the target", async () => {
+    read.mockReturnValue(legacy(60, [30, 60, 0]) as never);
+
+    const result = await applyFpsCap({ ...optionsFor, targetFps: 70 });
+
+    expect(result).toEqual({ status: "request_sent", value: 0 });
+    expect(write).toHaveBeenCalledWith({}, { scope: "game", runningGameId: 42 }, "legacyFrameRate", 0);
+  });
+
+  it("releases a stale lower app limit when no option can reach the target", async () => {
+    read.mockReturnValue(app(60) as never);
+
+    const result = await applyFpsCap({ ...optionsFor, targetFps: 70 });
+
+    expect(result).toEqual({ status: "request_sent", value: null });
+    expect(write).toHaveBeenCalledWith({}, { scope: "game", runningGameId: 42 }, "disableFrameLimit", true);
   });
 
   it("reports unavailable when Steam exposes no frame-rate control", async () => {

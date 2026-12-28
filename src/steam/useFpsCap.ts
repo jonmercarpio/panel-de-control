@@ -177,7 +177,8 @@ export function useFpsCap(
     if (!state.available) return;
     const desired = fpsCapValue(targetFps, state.options);
     const needsProfile = requiresRef.current;
-    const satisfied = !needsProfile && state.capped && state.value === desired;
+    const belowTarget = state.capped && state.value !== null && state.value > 0 && state.value < targetFps;
+    const satisfied = desired !== null && !needsProfile && state.capped && state.value === desired;
     if (satisfied) {
       pendingKey.current = null;
       if (syncTimer.current) {
@@ -186,8 +187,12 @@ export function useFpsCap(
       }
       return;
     }
-    if (!needsProfile && desired === null) return;
-    const key = `${targetFps}|${state.value}|${state.capped}|${needsProfile}`;
+    // No Steam option can hold the target: never leave a lower limit active,
+    // because it makes the Auto-TDP target unreachable and pins the setpoint at max.
+    if (desired === null && !belowTarget) return;
+    const key = desired === null
+      ? `release|${targetFps}|${state.value}|${needsProfile}`
+      : `${targetFps}|${state.value}|${state.capped}|${needsProfile}`;
     if (pendingKey.current === key) return;
     pendingKey.current = key;
     if (syncTimer.current) clearTimeout(syncTimer.current);
@@ -198,11 +203,15 @@ export function useFpsCap(
       const latest = stateRef.current;
       const latestDesired = fpsCapValue(targetFps, latest.options);
       const latestNeeds = requiresRef.current;
+      const latestBelowTarget = latest.capped
+        && latest.value !== null
+        && latest.value > 0
+        && latest.value < targetFps;
       if (
         !latestNeeds
         && (
-          latestDesired === null
-          || (latest.capped && latest.value === latestDesired)
+          (latestDesired === null && !latestBelowTarget)
+          || (latestDesired !== null && latest.capped && latest.value === latestDesired)
         )
       ) return;
       const now = Date.now();
