@@ -27,7 +27,7 @@ import decky
 from http_util import ssl_context  # top-level import (Decky adds py_modules to sys.path)
 from version import read_version
 
-_GITHUB_OWNER = "Hooandee"
+_GITHUB_OWNER = "jonmercarpio"
 _UA = "decky-self-updater"
 
 # Session cache: only hit GitHub once per Steam session (force=True bypasses it).

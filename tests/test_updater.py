@@ -204,9 +204,9 @@ def test_check_reads_every_release_page(updater, monkeypatch):
     result = updater.check(force=True)
 
     assert requested == [
-        "https://api.github.com/repos/Hooandee/panel-de-control/releases/latest",
-        "https://api.github.com/repos/Hooandee/panel-de-control/releases?per_page=100&page=1",
-        "https://api.github.com/repos/Hooandee/panel-de-control/releases?per_page=100&page=2",
+        "https://api.github.com/repos/jonmercarpio/panel-de-control/releases/latest",
+        "https://api.github.com/repos/jonmercarpio/panel-de-control/releases?per_page=100&page=1",
+        "https://api.github.com/repos/jonmercarpio/panel-de-control/releases?per_page=100&page=2",
     ]
     assert result["latest"] == "0.2.0"
     assert result["notes"] == (
@@ -420,7 +420,7 @@ def test_check_does_not_install_an_older_release_when_latest_has_no_asset(update
     result = updater.check(force=True)
 
     assert requested == [
-        "https://api.github.com/repos/Hooandee/panel-de-control/releases/latest",
+        "https://api.github.com/repos/jonmercarpio/panel-de-control/releases/latest",
     ]
     assert result["latest"] == "0.3.0"
     assert result["download_url"] == ""
