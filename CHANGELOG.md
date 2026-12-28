@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.109.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.0...panel-de-control-v0.109.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **auto-tdp:** stop chasing unreachable FPS targets ([845eee1](https://github.com/jonmercarpio/panel-de-control/commit/845eee1df49b7f8094589ad163eb031022f3ddde))
+* **steam:** release a lower FPS cap under a higher target ([033be17](https://github.com/jonmercarpio/panel-de-control/commit/033be1719865dbd94a3f55d8f6d2f61bc53d4841))
+
 ## [0.109.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.108.0...panel-de-control-v0.109.0) (2026-12-28)
 
 
