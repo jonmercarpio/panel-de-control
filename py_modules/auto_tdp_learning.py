@@ -162,6 +162,45 @@ class AutoTdpLearningStore:
             "confidence": 0.0,
         }
 
+    def resume_near(self, appid, target_fps, on_ac, min_w, max_w):
+        """Resume from the nearest learned target for the same game and power source."""
+        if appid is None:
+            return None
+        source = "ac" if on_ac else "battery"
+        wanted = int(target_fps)
+        nearest = None
+        for key, profile in self._data["profiles"].items():
+            parts = str(key).rsplit(":", 2)
+            if len(parts) != 3 or parts[0] != str(appid) or parts[2] != source:
+                continue
+            if not isinstance(profile, dict):
+                continue
+            samples = profile.get("samples", [])
+            if not samples:
+                continue
+            try:
+                known_target = int(parts[1])
+            except (TypeError, ValueError):
+                continue
+            distance = abs(known_target - wanted)
+            if nearest is None or distance < nearest[0]:
+                nearest = (distance, known_target, samples)
+        if nearest is None:
+            return None
+        _distance, known_target, samples = nearest
+        if len(samples) >= self._required_samples:
+            watts = int(statistics.median_low(sample["watts"] for sample in samples))
+        else:
+            watts = int(samples[-1]["watts"])
+        minimum = int(min_w)
+        maximum = max(minimum, int(max_w))
+        return {
+            "watts": max(minimum, min(watts, maximum)),
+            "samples": len(samples),
+            "confidence": 0.0,
+            "source_target_fps": known_target,
+        }
+
     def reset(self):
         self._data = {"version": 2, "profiles": {}}
         atomic_json_save(self._path, self._data)

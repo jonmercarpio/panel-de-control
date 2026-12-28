@@ -6749,6 +6749,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 )
                 if learned is not None:
                     seed_source = "resume"
+                else:
+                    learned = self._auto_learning.resume_near(
+                        self._current_appid,
+                        config["target_fps"],
+                        ac,
+                        minimum,
+                        active,
+                    )
+                    if learned is not None:
+                        seed_source = "nearby"
         initial = learned["watts"] if learned is not None else config["initial_tdp"]
         self._auto_controller = auto_tdp.AutoTdpController(
             initial_w=initial,
@@ -7488,47 +7498,85 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
         if applies_to_current and self._game_power_write_allowed():
             # A target or range edit is not a new session: dropping back to the
-            # initial TDP would dip the frame rate for minutes. Keep the current
-            # setpoint unless the player explicitly changed the initial value.
+            # initial TDP would dip the frame rate for minutes. Retarget the live
+            # controller in place when only the FPS target changed; keep its
+            # current setpoint for range edits too unless the initial value changed.
             previous_setpoint = self._auto_setpoint
-            keep_setpoint = (
-                previous_setpoint
-                if previous_setpoint is not None
-                and initial == previous["initial_tdp"]
-                else None
+            initial_changed = initial != previous["initial_tdp"]
+            range_changed = (
+                minimum != previous["min_tdp"]
+                or maximum != previous["max_tdp"]
             )
-            self._reset_auto_session("config_changed")
-            if (
-                self._current_appid is not None
+            target_changed = target != previous["target_fps"]
+            can_retarget = bool(
+                target_changed
+                and not initial_changed
+                and not range_changed
+                and self._auto_controller is not None
+                and self._auto_context is not None
+                and self._auto_context[0] == self._current_appid
                 and self._tdp_profiles.auto_tdp(self._current_appid)
                 and self._auto_tdp_supported()
-            ):
-                controller, _created = self._ensure_auto_session(
-                    read_on_ac(),
-                    observation=self._tdp_observation,
+            )
+            if can_retarget:
+                controller = self._auto_controller
+                decision = controller.retarget(target)
+                context = self._auto_context
+                self._auto_context = (
+                    context[0],
+                    target,
+                    context[2],
+                    context[3],
+                    context[4],
+                    context[5],
                 )
-                if keep_setpoint is not None and controller is not None:
-                    kept = controller.adopt_setpoint(keep_setpoint)
-                    self._auto_setpoint = kept
-                    self._auto_seed_source = "current"
-                    self._auto_seed_watts = kept
-                    self._auto_status = {
-                        **controller.snapshot().as_dict(),
-                        "reason": "current_seed",
-                        "signal_age_s": None,
-                        "focus": None,
-                        "seed_source": "current",
-                        "seed_watts": kept,
-                        "held_watts": (
-                            self._auto_ui_hold_watts if self._ui_active else None
-                        ),
-                    }
+                self._auto_setpoint = decision.setpoint
+                self._auto_seed_source = "current"
+                self._auto_seed_watts = controller.setpoint
+                self._auto_applied = False
+                self._record_auto_status(decision, {})
                 if self._ui_active:
                     await self._apply_auto_ui_floor()
                 else:
                     await self._apply_auto_seed("auto-config")
-            elif self._current_appid is None and self._auto_control_active():
-                await self._apply_tdp_now("auto-ui-floor")
+            else:
+                keep_setpoint = (
+                    previous_setpoint
+                    if previous_setpoint is not None and not initial_changed
+                    else None
+                )
+                self._reset_auto_session("config_changed")
+                if (
+                    self._current_appid is not None
+                    and self._tdp_profiles.auto_tdp(self._current_appid)
+                    and self._auto_tdp_supported()
+                ):
+                    controller, _created = self._ensure_auto_session(
+                        read_on_ac(),
+                        observation=self._tdp_observation,
+                    )
+                    if keep_setpoint is not None and controller is not None:
+                        kept = controller.adopt_setpoint(keep_setpoint)
+                        self._auto_setpoint = kept
+                        self._auto_seed_source = "current"
+                        self._auto_seed_watts = kept
+                        self._auto_status = {
+                            **controller.snapshot().as_dict(),
+                            "reason": "current_seed",
+                            "signal_age_s": None,
+                            "focus": None,
+                            "seed_source": "current",
+                            "seed_watts": kept,
+                            "held_watts": (
+                                self._auto_ui_hold_watts if self._ui_active else None
+                            ),
+                        }
+                    if self._ui_active:
+                        await self._apply_auto_ui_floor()
+                    else:
+                        await self._apply_auto_seed("auto-config")
+                elif self._current_appid is None and self._auto_control_active():
+                    await self._apply_tdp_now("auto-ui-floor")
         return self._tdp_state(await self._read_tdp_observation())
 
     def _auto_responsive_hold_active(self, reason, reading=None):

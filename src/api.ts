@@ -259,7 +259,7 @@ export interface AutoTdpLive {
   target_fps: number | null;
   signal_age_s: number | null;
   focus: string | null;
-  seed_source: "initial" | "learned" | null;
+  seed_source: "initial" | "learned" | "resume" | "current" | "nearby" | null;
   seed_watts: number | null;
   held_watts: number | null;
 }

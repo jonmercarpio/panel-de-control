@@ -146,6 +146,7 @@ class AutoTdpController:
         self._cooldown_until = 0.0
         self._probe_retry_at = 0.0
         self._probe_failures = 0
+        self._probe_floor_w = None
         self._rise_base = self.setpoint
         self._rise_budget_w = 6
         # A target above the game's real FPS ceiling (frame cap, display, engine)
@@ -186,6 +187,43 @@ class AutoTdpController:
         self._clear_probe()
         self._clear_plateau()
         return kept
+
+    def retarget(self, target_fps):
+        """Apply a new FPS target in place, preserving the live session."""
+        previous = self.setpoint
+        old_target = self.target_fps
+        self.target_fps = max(1, int(target_fps))
+        self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
+        self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
+        self._clear_plateau()
+        self._probe_floor_w = None
+        self._probe_failures = 0
+        self._rise_stalls = 0
+        self._low_flags.clear()
+        self._low_since = None
+        self._last_rise_at = -math.inf
+        self._rise_base = self.setpoint
+        self._cooldown_until = 0.0
+        self._probe_retry_at = 0.0
+        self._reset_stability()
+        self._reset_qualification_candidates()
+        self._reset_probe_settlement()
+        self._clear_probe()
+        self._pending_apply_from = None
+        self._clear_recovery_evidence()
+        self.setpoint = self._clamp(self.setpoint)
+        if (
+            self.target_fps > old_target
+            and self.fps is not None
+            and self.target_fps - self.fps > 2.0
+        ):
+            now = self._clock()
+            step = self._rise_step(self.target_fps - self.fps)
+            self._rise_anchor_w = self.setpoint
+            self._rise_anchor_fps = self.fps
+            self._rise_check = (now, self.fps)
+            return self._recover(self.setpoint, now, step=step)
+        return self._result("holding", "retarget", previous)
 
     def _result(self, state, reason, previous):
         self.state = state
@@ -317,6 +355,10 @@ class AutoTdpController:
         self._last_recovery_at = now
         if self._probe_from is not None:
             self.setpoint = self._clamp(self._probe_from)
+            self._probe_floor_w = max(
+                self._probe_floor_w or self.setpoint,
+                self.setpoint,
+            )
             self._clear_probe()
             self._probe_failures += 1
             # At the knee every probe costs a visible dip, so a repeated
@@ -652,6 +694,8 @@ class AutoTdpController:
         self._reset_stability()
         if self.setpoint <= self.min_w:
             return self._result("holding", "at_minimum", previous)
+        if self._probe_floor_w is not None and self.setpoint <= self._probe_floor_w:
+            return self._result("holding", "probe_floor", previous)
         self._probe_from = self.setpoint
         self._probe_baseline_fps = sum(values) / len(values)
         self.setpoint = self._clamp(self.setpoint - 1)

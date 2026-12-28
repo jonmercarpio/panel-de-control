@@ -147,3 +147,24 @@ def test_resume_uses_the_last_stable_sample_before_a_full_seed(tmp_path):
         "confidence": 0.0,
     }
     assert learned.resume("42", 90, False, 5, 75) is None
+
+
+def test_resume_near_uses_the_closest_target_for_the_same_game_and_source(tmp_path):
+    learned = store(tmp_path, required=4)
+    learned.record("42", 80, False, 40, stable=True)
+    learned.record("42", 55, False, 18, stable=True)
+    learned.record("42", 80, True, 30, stable=True)
+    learned.record("99", 75, False, 60, stable=True)
+
+    assert learned.resume_near("42", 70, False, 5, 75) == {
+        "watts": 40,
+        "samples": 1,
+        "confidence": 0.0,
+        "source_target_fps": 80,
+    }
+    assert learned.resume_near("42", 60, False, 5, 75)["watts"] == 18
+    assert learned.resume_near("42", 75, False, 5, 35)["watts"] == 35
+    assert learned.resume_near("42", 70, True, 5, 75)["watts"] == 30
+    assert AutoTdpLearningStore(str(tmp_path / "empty.json")).resume_near(
+        "42", 70, False, 5, 75
+    ) is None

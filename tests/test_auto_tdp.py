@@ -645,7 +645,7 @@ def test_general_recovery_resumes_after_probe_cooldown_finishes():
     assert (recovery.setpoint, recovery.reason) == (6, "fps_below_target")
 
 
-def test_failed_probe_waits_two_minutes_before_trying_lower_again():
+def test_failed_probe_blocks_the_same_lower_setpoint_for_the_session():
     control = controller(
         initial=6,
         minimum=3,
@@ -670,7 +670,8 @@ def test_failed_probe_waits_two_minutes_before_trying_lower_again():
 
     assert (rollback.setpoint, rollback.reason) == (6, "probe_regressed")
     assert (held.setpoint, held.reason) == (6, "cooldown")
-    assert (retry.setpoint, retry.reason) == (5, "probe_down")
+    assert (retry.setpoint, retry.reason) == (6, "probe_floor")
+    assert control._probe_floor_w == 6
 
 
 def test_failed_probe_backoff_never_delays_recovery():
@@ -819,7 +820,7 @@ def test_small_dip_inside_the_stability_window_does_not_restart_it():
     assert (probe.setpoint, probe.reason) == (19, "probe_down")
 
 
-def test_repeated_failed_probes_double_the_wait():
+def test_retarget_allows_a_fresh_probe_after_a_failed_probe_floor():
     control = controller(
         initial=6,
         minimum=3,
@@ -835,18 +836,14 @@ def test_repeated_failed_probes_double_the_wait():
     step(control, fps=60, gpu=70, after=1)
     control.confirm_apply()
     step(control, fps=59, gpu=70, after=1)
-    first_wait = control._probe_retry_at - control.test_clock.now
     control.confirm_apply()
+    assert control._probe_floor_w == 6
 
-    step(control, fps=60, gpu=70, after=120)
-    probe = step(control, fps=60, gpu=70, after=1)
-    assert probe.reason == "probe_down"
-    control.confirm_apply()
-    step(control, fps=59, gpu=70, after=1)
-    second_wait = control._probe_retry_at - control.test_clock.now
+    control.retarget(50)
+    step(control, fps=50, gpu=70)
+    probe = step(control, fps=50, gpu=70, after=1)
 
-    assert first_wait == 120
-    assert second_wait == 240
+    assert (probe.setpoint, probe.reason) == (5, "probe_down")
 
 
 def test_rise_budget_stops_hitch_ratcheting():
@@ -899,6 +896,61 @@ def test_adopt_setpoint_clamps_and_resets_rise_floor():
     assert control.setpoint == 5
     assert control._starting_w == 5
     assert control._rise_base == 5
+
+
+def test_failed_probe_sets_a_session_floor_at_the_last_stable_setpoint():
+    control = controller(initial=15, maximum=35, warmup_s=0, stable_s=10)
+    probe = reach_probe(control)
+    assert probe.setpoint == 14
+    control.confirm_apply()
+
+    rollback = step(control, fps=36.0, after=5)
+    assert rollback.setpoint == 15
+    assert rollback.reason == "probe_regressed"
+    assert control._probe_floor_w == 15
+    control.confirm_apply()
+
+    step(control, fps=40.0, after=130)
+    step(control, fps=40.0, after=9)
+    held = step(control, fps=40.0, after=9)
+
+    assert (held.setpoint, held.reason) == (15, "probe_floor")
+
+
+def test_retarget_up_raises_immediately_from_the_live_fps():
+    control = controller(
+        initial=5,
+        minimum=5,
+        maximum=75,
+        target=70,
+        warmup_s=0,
+        qualification_s=0,
+    )
+    step(control, fps=72.0)
+
+    decision = control.retarget(100)
+
+    assert decision.target_fps == 100
+    assert decision.setpoint == 11
+    assert decision.state == "recovering"
+    assert decision.changed is True
+    assert decision.reason == "fps_below_target"
+
+
+def test_retarget_down_preserves_the_setpoint_and_clears_the_probe_floor():
+    control = controller(initial=15, maximum=35, warmup_s=0, stable_s=10)
+    probe = reach_probe(control)
+    assert probe.setpoint == 14
+    control.confirm_apply()
+    step(control, fps=36.0, after=5)
+    assert control._probe_floor_w == 15
+
+    decision = control.retarget(30)
+
+    assert decision.target_fps == 30
+    assert decision.setpoint == 15
+    assert decision.reason == "retarget"
+    assert control._probe_floor_w is None
 
 
 def test_plateau_resumes_when_fps_falls_below_the_held_level():
