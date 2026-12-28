@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.110.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.3...panel-de-control-v0.110.0) (2026-12-28)
+
+
+### Features
+
+* **auto-tdp:** retarget faster, reuse nearby targets and remember probe floors ([44e73ce](https://github.com/jonmercarpio/panel-de-control/commit/44e73ce0aa6ecf4a97b2b419a6739a88fc1866c7))
+
+
+### Bug Fixes
+
+* **auto-tdp:** keep controller invariants when preserving a setpoint ([d97b8c4](https://github.com/jonmercarpio/panel-de-control/commit/d97b8c4f719f469f1ce59d514de3fc2cd66123a7))
+* **gpd-win5:** cap Auto-TDP targets at the 120 Hz panel ([7b204a2](https://github.com/jonmercarpio/panel-de-control/commit/7b204a2c756f17bde9b8bc7e48d1a1f7a2bdad8b))
+
 ## [0.109.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.2...panel-de-control-v0.109.3) (2026-12-28)
 
 
