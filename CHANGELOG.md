@@ -3,9 +3,29 @@
 ## [0.109.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.1...panel-de-control-v0.109.2) (2026-12-28)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** make the Steam FPS cap opt-in ([874179c](https://github.com/jonmercarpio/panel-de-control/commit/874179c987dfb0728784953e15cbe3d3995b922e))
+* **auto‑tdp:** el límite de FPS de Steam ahora es opcional y está desactivado por defecto.
+
+### English
+
+* **auto-tdp:** the Steam FPS cap is now optional and off by default.
+
+### Italiano
+
+* **auto-tdp:** il limite FPS di Steam ora è facoltativo e disattivato per impostazione predefinita.
+
+### Deutsch
+
+* **auto-tdp:** Das FPS-Limit von Steam ist jetzt optional und standardmäßig deaktiviert.
+
+### Português (Brasil)
+
+* **auto-tdp:** o limite de FPS do Steam agora é opcional e fica desativado por padrão.
+
+### Français
+
+* **auto-tdp:** la limite de FPS de Steam est désormais optionnelle et désactivée par défaut.
 
 ## [0.109.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.0...panel-de-control-v0.109.1) (2026-12-28)
 
