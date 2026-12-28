@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.110.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.2...panel-de-control-v0.110.3) (2026-12-28)
+
+
+### Performance Improvements
+
+* **auto-tdp:** poll active games twice as often ([2288d3e](https://github.com/jonmercarpio/panel-de-control/commit/2288d3ee49c59006662f983e22ceea8488c3e048))
+
 ## [0.110.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.1...panel-de-control-v0.110.2) (2026-12-28)
 
 
