@@ -3,9 +3,29 @@
 ## [0.110.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.0...panel-de-control-v0.110.1) (2026-12-28)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** only probe down with FPS headroom above target ([aad8bba](https://github.com/jonmercarpio/panel-de-control/commit/aad8bba9bc40a8a833167ab4dd61725c83b1dcbf))
+* **auto‑tdp:** solo baja la potencia cuando hay margen de FPS por encima del objetivo.
+
+### English
+
+* **auto-tdp:** only probe downward when FPS has headroom above the target.
+
+### Italiano
+
+* **auto-tdp:** riduce la potenza solo quando gli FPS hanno margine sopra l'obiettivo.
+
+### Deutsch
+
+* **auto-tdp:** senkt die Leistung nur, wenn die FPS Spielraum über dem Ziel haben.
+
+### Português (Brasil)
+
+* **auto-tdp:** só reduz a potência quando os FPS têm folga acima da meta.
+
+### Français
+
+* **auto-tdp:** ne baisse la puissance que lorsque les FPS disposent d'une marge au-dessus de la cible.
 
 ## [0.110.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.3...panel-de-control-v0.110.0) (2026-12-28)
 
