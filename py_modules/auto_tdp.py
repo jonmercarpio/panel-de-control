@@ -148,6 +148,19 @@ class AutoTdpController:
         self._probe_failures = 0
         self._rise_base = self.setpoint
         self._rise_budget_w = 6
+        # A target above the game's real FPS ceiling (frame cap, display, engine)
+        # looks like an endless deficit. Remember whether extra watts actually moved
+        # FPS; after repeated no-gain rises, fall back to the lowest setpoint that
+        # held the FPS instead of climbing to the device maximum.
+        self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
+        self._plateau_stall_limit = 3
+        self._plateau_settle_s = 4.0
+        self._plateau_active = False
+        self._plateau_fps = None
+        self._rise_anchor_w = None
+        self._rise_anchor_fps = None
+        self._rise_check = None
+        self._rise_stalls = 0
         self._probe_from = None
         self._probe_baseline_fps = None
         self._pending_apply_from = None
@@ -196,6 +209,47 @@ class AutoTdpController:
     def _clear_recovery_evidence(self):
         self._last_low_fps_at = None
         self._last_recovery_at = None
+
+    def _clear_plateau(self):
+        self._plateau_active = False
+        self._plateau_fps = None
+        self._rise_anchor_w = None
+        self._rise_anchor_fps = None
+        self._rise_check = None
+        self._rise_stalls = 0
+
+    def _plateau_drop_tolerance(self):
+        return max(1.0, self.target_fps * 0.02)
+
+    def _evaluate_rise(self, previous, now):
+        if self._rise_check is None:
+            return None
+        started_at, base_fps = self._rise_check
+        if now - started_at < self._plateau_settle_s:
+            return None
+        self._rise_check = None
+        current_fps = self.fps if self.fps is not None else base_fps
+        if current_fps - base_fps >= self._plateau_gain_fps:
+            self._rise_stalls = 0
+            self._rise_anchor_w = None
+            self._rise_anchor_fps = None
+            return None
+        self._rise_stalls += 1
+        if self._rise_stalls < self._plateau_stall_limit:
+            return None
+        floor = self._rise_anchor_w if self._rise_anchor_w is not None else previous
+        fps_floor = self._rise_anchor_fps if self._rise_anchor_fps is not None else current_fps
+        self._plateau_active = True
+        self._plateau_fps = fps_floor
+        self._rise_stalls = 0
+        self._rise_anchor_w = None
+        self._rise_anchor_fps = None
+        self._low_flags.clear()
+        self._low_since = None
+        if floor != previous:
+            self.setpoint = self._clamp(floor)
+            self._pending_apply_from = previous
+        return self._result("holding", "fps_plateau", previous)
 
     def _pause(self, reason, previous):
         self._reset_stability()
@@ -357,6 +411,7 @@ class AutoTdpController:
         self._gameplay_qualified = False
         self._low_load_qualified = False
         self._gameplay_gpu_baseline = None
+        self._clear_plateau()
         self.setpoint = self._clamp(max(self.setpoint, self._starting_w))
         self._rise_base = self.setpoint
         self._pending_apply_from = previous if self.setpoint != previous else None
@@ -420,6 +475,11 @@ class AutoTdpController:
         deficit = self.target_fps - self.fps
         if deficit > 2.0:
             self._last_low_fps_at = now
+            if self._plateau_active:
+                if self.fps < self._plateau_fps - self._plateau_drop_tolerance():
+                    self._clear_plateau()
+                else:
+                    return self._result("holding", "fps_plateau", previous)
             self._low_flags.append(True)
             if self._low_since is None:
                 self._low_since = now
@@ -440,6 +500,9 @@ class AutoTdpController:
             if self._probe_from is not None:
                 # A probe that just failed: never debounce its rollback.
                 sustained = True
+            plateau = self._evaluate_rise(previous, now)
+            if plateau is not None:
+                return plateau
             if not sustained:
                 # One hitch is not a power deficit: wait for it to show up again
                 # instead of ratcheting the setpoint up on every stray frame.
@@ -471,12 +534,19 @@ class AutoTdpController:
                     self._rise_base = self.setpoint
                 else:
                     return self._result("holding", "rise_budget", previous)
+            if self._rise_stalls == 0:
+                self._rise_anchor_w = previous
+                self._rise_anchor_fps = self.fps
+            if self._rise_check is None:
+                self._rise_check = (now, self.fps)
             self._last_rise_at = now
             self._low_flags.clear()
             # A marginal deficit gets a one-watt correction so the up/down policy
             # stays balanced against the one-watt probe; only real under-powering
             # earns the fast two-watt jump.
             return self._recover(previous, now, step=step)
+        if self._plateau_active:
+            self._clear_plateau()
         self._low_flags.append(False)
         self._low_since = None
 

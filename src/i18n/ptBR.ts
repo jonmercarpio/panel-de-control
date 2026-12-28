@@ -1722,6 +1722,7 @@ export const ptBR: Record<string, string> = {
   "tdp.auto.status.waiting_game": "Será ativado ao iniciar um jogo",
   "tdp.auto.status.awaiting_gameplay": "Aguardando carga de jogo · {watts}",
   "tdp.auto.status.load_shift": "Carga reduzida · mantendo {watts}",
+  "tdp.auto.status.fps_plateau": "FPS limitado · mantendo {watts}",
   "tdp.auto.status.paused_menu": "Menu aberto · mantendo {watts}",
   "tdp.auto.status.paused_menu_stable": "Menu aberto · potência estável",
   "tdp.auto.status.paused_signal": "Aguardando uma leitura de FPS confiável · {watts}",

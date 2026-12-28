@@ -38,6 +38,9 @@ function statusKey(live: AutoTdpLive): string {
   if (live.reason === "load_shift") {
     return "tdp.auto.status.load_shift";
   }
+  if (live.reason === "fps_plateau") {
+    return "tdp.auto.status.fps_plateau";
+  }
   if (live.state !== "paused") return `tdp.auto.status.${live.state}`;
   if (
     live.reason === "ui_active"

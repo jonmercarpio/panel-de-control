@@ -1786,6 +1786,7 @@ export const de: Record<string, string> = {
   "tdp.auto.status.waiting_game": "Wird beim Start eines Spiels aktiviert",
   "tdp.auto.status.awaiting_gameplay": "Wartet auf Spiellast · {watts}",
   "tdp.auto.status.load_shift": "Reduzierte Last · hält {watts}",
+  "tdp.auto.status.fps_plateau": "FPS begrenzt · hält {watts}",
   "tdp.auto.status.paused_menu": "Menü geöffnet · hält {watts}",
   "tdp.auto.status.paused_menu_stable": "Menü geöffnet · Leistung stabil",
   "tdp.auto.status.paused_signal": "Wartet auf eine zuverlässige FPS-Messung · {watts}",

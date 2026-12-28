@@ -189,6 +189,7 @@ describe("AutoTdpCard", () => {
 
   it.each([
     ["holding", "above_target", 14, null, 40.2, "tdp.auto.status.holding 40 14 W"],
+    ["holding", "fps_plateau", 9, null, 60, "tdp.auto.status.fps_plateau 60 9 W"],
     ["paused", "no_game_focus", 5, 19, null, "tdp.auto.status.paused_menu 19 W"],
     ["paused", "ui_active", 5, null, null, "tdp.auto.status.paused_menu_stable"],
     ["warming", "warming", 16, null, null, "tdp.auto.status.warming 16 W"],

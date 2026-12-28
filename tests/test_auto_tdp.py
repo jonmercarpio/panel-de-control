@@ -870,6 +870,47 @@ def test_rise_budget_extends_after_a_sustained_deficit():
     assert control.setpoint > 26
 
 
+def test_unreachable_fps_target_falls_back_instead_of_ramping_to_max():
+    control = controller(
+        initial=9,
+        minimum=5,
+        maximum=75,
+        target=70,
+        warmup_s=0,
+        qualification_s=0,
+    )
+
+    decisions = []
+    for index in range(8):
+        decisions.append(step(control, fps=60.0, gpu=70, after=0 if index == 0 else 4))
+
+    assert max(decision.setpoint for decision in decisions) == 27
+    assert decisions[-1].reason == "fps_plateau"
+    assert control.setpoint == 9
+    assert all(decision.setpoint < 75 for decision in decisions)
+
+
+def test_plateau_resumes_when_fps_falls_below_the_held_level():
+    control = controller(
+        initial=9,
+        minimum=5,
+        maximum=75,
+        target=70,
+        warmup_s=0,
+        qualification_s=0,
+    )
+    for index in range(8):
+        step(control, fps=60.0, gpu=70, after=0 if index == 0 else 4)
+    assert control.reason == "fps_plateau"
+
+    resumed = step(control, fps=52.0, gpu=70, after=4)
+    raised = step(control, fps=52.0, gpu=70, after=4)
+
+    assert resumed.setpoint == 9
+    assert raised.setpoint == 15
+    assert raised.reason == "fps_below_target"
+
+
 def test_clean_probe_uses_its_own_short_cooldown():
     control = controller(
         initial=20,
