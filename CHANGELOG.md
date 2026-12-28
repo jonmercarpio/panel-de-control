@@ -3,15 +3,41 @@
 ## [0.110.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.3...panel-de-control-v0.110.0) (2026-12-28)
 
 
-### Features
+### Español
 
-* **auto-tdp:** retarget faster, reuse nearby targets and remember probe floors ([44e73ce](https://github.com/jonmercarpio/panel-de-control/commit/44e73ce0aa6ecf4a97b2b419a6739a88fc1866c7))
+* **auto‑tdp:** cambia de objetivo más rápido, reutiliza objetivos cercanos y recuerda los mínimos de sondeo fallidos.
+* **auto‑tdp:** mantiene las invariantes del controlador al conservar un punto de consigna.
+* **gpd‑win5:** limita los objetivos de Auto‑TDP al panel de 120 Hz.
 
+### English
 
-### Bug Fixes
+* **auto-tdp:** retarget faster, reuse nearby targets and remember failed probe floors.
+* **auto-tdp:** keep controller invariants when preserving a setpoint.
+* **gpd-win5:** cap Auto-TDP targets at the 120 Hz panel.
 
-* **auto-tdp:** keep controller invariants when preserving a setpoint ([d97b8c4](https://github.com/jonmercarpio/panel-de-control/commit/d97b8c4f719f469f1ce59d514de3fc2cd66123a7))
-* **gpd-win5:** cap Auto-TDP targets at the 120 Hz panel ([7b204a2](https://github.com/jonmercarpio/panel-de-control/commit/7b204a2c756f17bde9b8bc7e48d1a1f7a2bdad8b))
+### Italiano
+
+* **auto-tdp:** cambia obiettivo più rapidamente, riutilizza obiettivi vicini e ricorda i limiti inferiori di sondaggio falliti.
+* **auto-tdp:** mantiene le invarianti del controller quando conserva un setpoint.
+* **gpd-win5:** limita gli obiettivi Auto-TDP al pannello a 120 Hz.
+
+### Deutsch
+
+* **auto-tdp:** wechselt das Ziel schneller, nutzt nahe Ziele weiter und merkt sich fehlgeschlagene Sondierungsuntergrenzen.
+* **auto-tdp:** erhält die Controller-Invarianten beim Beibehalten eines Sollwerts.
+* **gpd-win5:** begrenzt Auto-TDP-Ziele auf das 120-Hz-Panel.
+
+### Português (Brasil)
+
+* **auto-tdp:** troca de meta mais rápido, reutiliza metas próximas e lembra os pisos de sondagem que falharam.
+* **auto-tdp:** mantém as invariantes do controlador ao preservar um ponto de ajuste.
+* **gpd-win5:** limita as metas do Auto-TDP ao painel de 120 Hz.
+
+### Français
+
+* **auto-tdp:** change de cible plus vite, réutilise les cibles proches et mémorise les planchers de sondage échoués.
+* **auto-tdp:** préserve les invariants du contrôleur lors de la conservation d'une consigne.
+* **gpd-win5:** limite les cibles Auto-TDP à l'écran 120 Hz.
 
 ## [0.109.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.109.2...panel-de-control-v0.109.3) (2026-12-28)
 
