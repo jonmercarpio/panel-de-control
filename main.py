@@ -7508,11 +7508,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     observation=self._tdp_observation,
                 )
                 if keep_setpoint is not None and controller is not None:
-                    kept = max(
-                        controller.min_w,
-                        min(int(keep_setpoint), controller.max_w),
-                    )
-                    controller.setpoint = kept
+                    kept = controller.adopt_setpoint(keep_setpoint)
                     self._auto_setpoint = kept
                     self._auto_seed_source = "current"
                     self._auto_seed_watts = kept

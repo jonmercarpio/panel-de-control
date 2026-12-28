@@ -890,6 +890,17 @@ def test_unreachable_fps_target_falls_back_instead_of_ramping_to_max():
     assert all(decision.setpoint < 75 for decision in decisions)
 
 
+def test_adopt_setpoint_clamps_and_resets_rise_floor():
+    control = controller(initial=15, minimum=5, maximum=35)
+
+    kept = control.adopt_setpoint(3)
+
+    assert kept == 5
+    assert control.setpoint == 5
+    assert control._starting_w == 5
+    assert control._rise_base == 5
+
+
 def test_plateau_resumes_when_fps_falls_below_the_held_level():
     control = controller(
         initial=9,

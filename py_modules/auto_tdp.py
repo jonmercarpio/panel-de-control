@@ -176,6 +176,17 @@ class AutoTdpController:
     def _clamp(self, watts):
         return max(self.min_w, min(int(watts), self.max_w))
 
+    def adopt_setpoint(self, watts):
+        """Keep a current setpoint across a config edit without restarting the ramp."""
+        kept = self._clamp(watts)
+        self.setpoint = kept
+        self._starting_w = kept
+        self._rise_base = kept
+        self._pending_apply_from = None
+        self._clear_probe()
+        self._clear_plateau()
+        return kept
+
     def _result(self, state, reason, previous):
         self.state = state
         self.reason = reason
