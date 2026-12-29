@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.112.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.1...panel-de-control-v0.112.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** restore last stable setpoint on urgent drop ([6cd2176](https://github.com/jonmercarpio/panel-de-control/commit/6cd2176588a640056340e2a0f8e908462317d986))
+
 ## [0.112.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.0...panel-de-control-v0.112.1) (2026-12-29)
 
 
