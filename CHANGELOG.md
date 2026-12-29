@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.110.5](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.4...panel-de-control-v0.110.5) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** smooth retargeting, ratio steps and downward probes ([9db4245](https://github.com/jonmercarpio/panel-de-control/commit/9db424557ddf9cdd27b69fb154050007b29938f0))
+
 ## [0.110.4](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.3...panel-de-control-v0.110.4) (2026-12-28)
 
 
