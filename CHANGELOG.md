@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.2...panel-de-control-v0.113.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** add adaptive initial floor and gradual decay ([fd0b36b](https://github.com/jonmercarpio/panel-de-control/commit/fd0b36bf4e2a198192599a512f5b66eb870b28c0))
+
 ## [0.113.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.1...panel-de-control-v0.113.2) (2026-12-29)
 
 
