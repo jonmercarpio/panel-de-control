@@ -3,9 +3,29 @@
 ## [0.113.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.2...panel-de-control-v0.113.3) (2026-12-29)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** add adaptive initial floor and gradual decay ([fd0b36b](https://github.com/jonmercarpio/panel-de-control/commit/fd0b36bf4e2a198192599a512f5b66eb870b28c0))
+* **auto‑tdp:** añade un piso inicial adaptativo relativo al punto de partida y lo reduce gradualmente con margen sostenido.
+
+### English
+
+* **auto-tdp:** add an adaptive initial floor relative to the starting setpoint and decay it gradually with sustained headroom.
+
+### Italiano
+
+* **auto-tdp:** aggiunge un limite minimo iniziale adattivo rispetto al setpoint di partenza e lo riduce gradualmente con margine sostenuto.
+
+### Deutsch
+
+* **auto-tdp:** fügt eine adaptive Anfangsuntergrenze relativ zum Startwert hinzu und baut sie bei anhaltendem Spielraum schrittweise ab.
+
+### Português (Brasil)
+
+* **auto-tdp:** adiciona um piso inicial adaptativo relativo ao setpoint inicial e o reduz gradualmente com folga sustentada.
+
+### Français
+
+* **auto-tdp:** ajoute un plancher initial adaptatif relatif à la consigne de départ et le réduit progressivement avec une marge soutenue.
 
 ## [0.113.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.1...panel-de-control-v0.113.2) (2026-12-29)
 
