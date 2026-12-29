@@ -3,9 +3,29 @@
 ## [0.113.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.1...panel-de-control-v0.113.2) (2026-12-29)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** learn recovery target from stable FPS history ([d290cab](https://github.com/jonmercarpio/panel-de-control/commit/d290cababe788cac6007f539cdaddd92982e685e))
+* **auto‑tdp:** aprende el objetivo de recuperación del historial estable de FPS, decae el piso gradualmente y usa saltos urgentes mayores.
+
+### English
+
+* **auto-tdp:** learn the recovery target from stable FPS history, decay the floor gradually, and use larger urgent jumps.
+
+### Italiano
+
+* **auto-tdp:** apprende il target di recupero dalla cronologia FPS stabile, riduce gradualmente il limite minimo e usa salti urgenti maggiori.
+
+### Deutsch
+
+* **auto-tdp:** lernt das Erholungsziel aus der stabilen FPS-Historie, baut die Untergrenze schrittweise ab und nutzt größere dringende Sprünge.
+
+### Português (Brasil)
+
+* **auto-tdp:** aprende o alvo de recuperação a partir do histórico estável de FPS, reduz o piso gradualmente e usa saltos urgentes maiores.
+
+### Français
+
+* **auto-tdp:** apprend la cible de reprise depuis l'historique FPS stable, abaisse progressivement le plancher et utilise des sauts urgents plus grands.
 
 ## [0.113.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.0...panel-de-control-v0.113.1) (2026-12-29)
 
