@@ -126,13 +126,28 @@ class TdpFpsHistory:
             return self._bucket_fps(lower[-1])
         return self._bucket_fps(upper[0])
 
-    def watts_for_target(self, target_fps, min_w, max_w):
+    def watts_for_target(
+        self,
+        target_fps,
+        min_w,
+        max_w,
+        reference_ratio=None,
+    ):
         for watts in sorted(self._buckets):
             if watts < min_w or watts > max_w:
                 continue
             value = self._bucket_fps(watts)
-            if value is not None and value >= target_fps:
-                return watts
+            if value is None or value < target_fps:
+                continue
+            if reference_ratio is not None:
+                ratio = watts / max(value, 5.0)
+                if not (
+                    reference_ratio * 0.75
+                    <= ratio
+                    <= reference_ratio * 1.35
+                ):
+                    continue
+            return watts
         return None
 
     def samples(self):
@@ -221,7 +236,6 @@ class AutoTdpController:
         self._pending_apply_from = None
         self._probe_floor_w = None
         self._deferred_retarget = False
-        self._last_stable_w = None
         self._last_fresh_at = None
         self._stale_pending = False
 
@@ -401,7 +415,6 @@ class AutoTdpController:
                 and now - self._stable_since >= self._stable_s
             ):
                 self._stable_reported = True
-                self._last_stable_w = previous
                 return self._result("holding", "probe_stable", previous)
         else:
             self._stable_since = None
@@ -525,12 +538,12 @@ class AutoTdpController:
             int(math.ceil(deficit * ratio * self._control_gain)),
         )
         target = estimate
-        if self._last_stable_w is not None and self._last_stable_w > previous:
-            target = max(target, self._last_stable_w)
+        reference_ratio = previous / max(float(self.fps), 5.0)
         history_target = self._tdp_fps_history.watts_for_target(
             self.target_fps,
             self.min_w,
             self.max_w,
+            reference_ratio=reference_ratio,
         )
         if history_target is not None and history_target > previous:
             target = max(target, history_target)
@@ -741,7 +754,6 @@ class AutoTdpController:
         previous = self.setpoint
         old_target = self.target_fps
         self._deferred_retarget = False
-        self._last_stable_w = None
         self.target_fps = max(1, int(target_fps))
         self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)

@@ -266,7 +266,6 @@ def test_urgent_deficit_restores_the_last_stable_setpoint_immediately():
     step(control, fps=64, gpu=95)
     stable = step(control, fps=64, gpu=95, after=1)
     assert stable.reason == "probe_stable"
-    assert control._last_stable_w == 24
 
     for _ in range(4):
         step(control, fps=100, gpu=95, after=1)
@@ -290,6 +289,19 @@ def test_tdp_fps_history_estimates_fps_for_each_wattage():
     assert history.estimate_fps(25) == 80.0
     assert history.estimate_fps(20) == 70.5
     assert history.watts_for_target(75, 5, 75) == 25
+
+    history = TdpFpsHistory()
+    history.record(15, 118.0)
+    history.record(27, 72.0)
+    assert (
+        history.watts_for_target(
+            70,
+            5,
+            75,
+            reference_ratio=15 / 41,
+        )
+        == 27
+    )
 
 
 def test_urgent_recovery_uses_historical_wattage_for_target():
@@ -324,7 +336,6 @@ def test_urgent_recovery_scales_from_live_power_after_a_long_light_scene():
     step(control, fps=75, gpu=95)
     stable = step(control, fps=75, gpu=95, after=1)
     assert stable.reason == "probe_stable"
-    assert control._last_stable_w == 15
 
     recovered = step(control, fps=41, gpu=95, after=1)
 
