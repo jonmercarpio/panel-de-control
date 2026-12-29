@@ -359,50 +359,22 @@ def test_unreliable_fps_pauses_without_changing_tdp(reason):
     assert result.reason == reason
 
 
-def test_stale_recovery_uses_recent_low_fps_evidence_but_rate_limits():
-    control = controller(initial=5, maximum=30, target=40)
+def test_stale_signal_never_raises_tdp_on_its_own():
+    control = controller(initial=19, maximum=30, target=60)
 
-    fresh = step(control, fps=36, gpu=99)
-    first_stale = step(control, fps=None, reason="fps_stale", gpu=99, after=6)
-    second_stale = step(control, fps=None, reason="fps_stale", gpu=99, after=2)
-    third_stale = step(control, fps=None, reason="fps_stale", gpu=99, after=2)
+    low = step(control, fps=50, gpu=95)
+    stale = step(control, fps=None, reason="fps_stale", gpu=95, after=1)
+    fresh = step(control, fps=52, gpu=95, after=1)
 
-    assert fresh.setpoint == 5
-    assert [
-        (decision.setpoint, decision.state, decision.reason)
-        for decision in (first_stale, second_stale, third_stale)
-    ] == [
-        (7, "recovering", "fps_stale_recovery"),
-        (9, "recovering", "fps_stale_recovery"),
-        (11, "recovering", "fps_stale_recovery"),
-    ]
-
-
-def test_stale_recovery_requires_confirming_low_fps_and_high_gpu():
-    expired = controller(initial=5, maximum=30, target=40)
-    low_load = controller(initial=5, maximum=30, target=40)
-
-    step(expired, fps=36, gpu=99)
-    expired_result = step(
-        expired,
-        fps=None,
-        reason="fps_stale",
-        gpu=99,
-        after=11.1,
+    assert (low.setpoint, low.reason) == (19, "fps_dip")
+    assert (stale.setpoint, stale.state, stale.reason) == (
+        19,
+        "paused",
+        "fps_stale",
     )
-    step(low_load, fps=36, gpu=99)
-    low_load_result = step(
-        low_load,
-        fps=None,
-        reason="fps_stale",
-        gpu=89,
-        after=2,
-    )
-
-    assert (expired_result.setpoint, expired_result.state) == (5, "paused")
-    assert expired_result.reason == "fps_stale"
-    assert (low_load_result.setpoint, low_load_result.state) == (5, "paused")
-    assert low_load_result.reason == "fps_stale"
+    assert fresh.setpoint > 19
+    assert fresh.state == "recovering"
+    assert fresh.reason == "fps_below_target"
 
 
 def test_short_stale_gap_keeps_controller_progress():

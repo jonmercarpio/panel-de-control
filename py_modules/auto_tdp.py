@@ -88,9 +88,6 @@ class AutoTdpController:
         qualification_gpu=35.0,
         low_load_qualification_s=12.0,
         load_shift_ratio=0.55,
-        stale_recovery_s=11.0,
-        stale_recovery_gpu=90.0,
-        recovery_interval_s=2.0,
         stale_progress_s=11.0,
         control_gain=0.9,
         damper_factor=-0.1,
@@ -116,9 +113,6 @@ class AutoTdpController:
             float(low_load_qualification_s),
         )
         self._load_shift_ratio = max(0.0, min(float(load_shift_ratio), 1.0))
-        self._stale_recovery_s = max(0.0, float(stale_recovery_s))
-        self._stale_recovery_gpu = max(0.0, float(stale_recovery_gpu))
-        self._recovery_interval_s = max(0.0, float(recovery_interval_s))
         self._stale_progress_s = max(0.0, float(stale_progress_s))
         self._control_gain = max(0.01, float(control_gain))
         self._damper_factor = float(damper_factor)
@@ -139,8 +133,6 @@ class AutoTdpController:
         self._prev_fps = None
         self._last_control_at = None
         self._last_adjust_at = -math.inf
-        self._last_recovery_at = None
-        self._last_low_fps_at = None
 
         self._low_flags = deque(maxlen=3)
         self._low_since = None
@@ -215,25 +207,6 @@ class AutoTdpController:
         self._rise_anchor_fps = None
         self._rise_check = None
         self._rise_stalls = 0
-
-    def _clear_recovery_evidence(self):
-        self._last_low_fps_at = None
-        self._last_recovery_at = None
-
-    def _has_recent_low_fps_evidence(self, signal_reason, gpu_busy, now):
-        return bool(
-            signal_reason == "fps_stale"
-            and self._last_low_fps_at is not None
-            and now - self._last_low_fps_at <= self._stale_recovery_s
-            and gpu_busy is not None
-            and gpu_busy >= self._stale_recovery_gpu
-        )
-
-    def _recovery_step_due(self, now):
-        return bool(
-            self._last_recovery_at is None
-            or now - self._last_recovery_at >= self._recovery_interval_s
-        )
 
     def _gpu_value(self, gpu_busy):
         if gpu_busy is None:
@@ -470,7 +443,6 @@ class AutoTdpController:
             self._down_anchor_w = previous
             self._down_anchor_samples = 0
             self._clear_plateau()
-            self._clear_recovery_evidence()
             return self._result("optimizing", "probe_down", previous)
 
         self._down_anchor_w = None
@@ -480,7 +452,6 @@ class AutoTdpController:
             self._rise_anchor_fps = self.fps
         if self._rise_check is None:
             self._rise_check = (now, self.fps)
-        self._last_recovery_at = now
         return self._result("recovering", "fps_below_target", previous)
 
     def _evaluate_rise(self, previous, now):
@@ -561,7 +532,6 @@ class AutoTdpController:
         self._gameplay_gpu_baseline = None
         self._reset_qualification_candidates()
         self._clear_plateau()
-        self._clear_recovery_evidence()
         self._last_fresh_at = None
         self._stale_pending = False
         self._last_adjust_at = -math.inf
@@ -576,7 +546,6 @@ class AutoTdpController:
         self._stable_since = None
         self._stable_reported = False
         self._reset_qualification_candidates()
-        self._clear_recovery_evidence()
         return self._result("paused", reason, previous)
 
     def _restore_starting_tdp(self, previous, now):
@@ -618,21 +587,6 @@ class AutoTdpController:
         self._clear_plateau()
         return self._result("recovering", "probe_regressed", previous)
 
-    def _stale_recovery(self, previous, now):
-        self._last_recovery_at = now
-        if self.setpoint >= self.max_w:
-            return self._result("recovering", "at_maximum", previous)
-        step = min(2, self._max_step_up_w)
-        self.setpoint = self._clamp(self.setpoint + step)
-        self._auto_w = float(self.setpoint)
-        self._pending_apply_from = previous
-        self._last_adjust_at = now
-        self._stable_since = None
-        self._stable_reported = False
-        self._down_anchor_w = None
-        self._down_anchor_samples = 0
-        return self._result("recovering", "fps_stale_recovery", previous)
-
     def _retarget_step(self, previous, now):
         deficit = self.target_fps - self.fps
         ratio_fps = self._smoothed_fps() or self.fps
@@ -652,7 +606,6 @@ class AutoTdpController:
         self._auto_w = float(new_setpoint)
         self._pending_apply_from = previous
         self._last_adjust_at = now
-        self._last_recovery_at = now
         self._down_anchor_w = None
         self._down_anchor_samples = 0
         self._stable_since = None
@@ -699,7 +652,6 @@ class AutoTdpController:
         self._pending_apply_from = None
         self._stable_since = None
         self._stable_reported = False
-        self._clear_recovery_evidence()
         self._reset_dipper()
         self._reset_control_tracking()
         self._auto_w = float(self.setpoint)
@@ -748,14 +700,6 @@ class AutoTdpController:
                         target_fps=self.target_fps,
                     )
                 return self._pause(reason, previous)
-            if self._has_recent_low_fps_evidence(signal_reason, gpu, now):
-                if self._recovery_step_due(now):
-                    return self._stale_recovery(previous, now)
-                return self._result(
-                    "recovering",
-                    "fps_stale_recovery_wait",
-                    previous,
-                )
             if reason == "fps_stale":
                 self.state = "paused"
                 self.reason = reason
@@ -787,7 +731,6 @@ class AutoTdpController:
         self._recent_fps.append(self.fps)
 
         if self._load_increased(gpu):
-            self._clear_recovery_evidence()
             return self._restore_starting_tdp(previous, now)
 
         if self._deferred_retarget:
@@ -812,7 +755,6 @@ class AutoTdpController:
 
         deficit = self.target_fps - self.fps
         if deficit > 2.0:
-            self._last_low_fps_at = now
             if self._plateau_active:
                 if (
                     self.fps
@@ -864,7 +806,6 @@ class AutoTdpController:
             self._clear_rise_tracking()
         self._low_flags.clear()
         self._low_since = None
-        self._clear_recovery_evidence()
 
         if self._load_shifted(gpu):
             return self._hold("load_shift", previous)
