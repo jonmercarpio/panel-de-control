@@ -26,7 +26,7 @@ def controller(initial=15, minimum=5, maximum=35, target=40, **timing):
         stable_s=timing.get("stable_s", 8),
         qualification_s=timing.get("qualification_s", 0),
         low_load_qualification_s=timing.get("low_load_qualification_s", 60),
-        min_adjust_interval_s=timing.get("min_adjust_interval_s", 2.0),
+        min_adjust_interval_s=timing.get("min_adjust_interval_s", 1.0),
         probe_confirm_samples=timing.get("probe_confirm_samples", 3),
         **{
             key: value
@@ -68,7 +68,7 @@ def test_warmup_holds_user_initial_tdp_for_elapsed_time():
     assert ready.setpoint <= 18
 
 
-def test_proportional_descent_is_limited_to_one_watt_every_two_seconds():
+def test_proportional_descent_is_limited_to_one_watt_per_second():
     clock = Clock()
     control = AutoTdpController(
         initial_w=24,
@@ -78,13 +78,10 @@ def test_proportional_descent_is_limited_to_one_watt_every_two_seconds():
         clock=clock,
         warmup_s=0,
         qualification_s=0,
-        min_adjust_interval_s=2.0,
     )
 
     clock.advance(1)
     first = control.step(fps=119, signal_reason="ok", gpu_busy=95)
-    clock.advance(1)
-    blocked = control.step(fps=119, signal_reason="ok", gpu_busy=95)
     clock.advance(1)
     second = control.step(fps=119, signal_reason="ok", gpu_busy=95)
 
@@ -93,7 +90,6 @@ def test_proportional_descent_is_limited_to_one_watt_every_two_seconds():
         "optimizing",
         "probe_down",
     )
-    assert (blocked.setpoint, blocked.changed) == (23, False)
     assert (second.setpoint, second.reason) == (22, "probe_down")
 
 
@@ -127,13 +123,13 @@ def test_upward_adjustment_is_proportional_and_capped_at_four_watts():
     )
 
 
-def test_upward_adjustments_respect_the_minimum_interval():
+def test_upward_adjustments_respect_the_one_second_interval():
     control = controller(initial=20, minimum=5, maximum=75, target=60)
 
     step(control, fps=30, gpu=95)
     first = step(control, fps=30, gpu=95, after=1)
-    blocked = step(control, fps=30, gpu=95, after=1)
-    second = step(control, fps=30, gpu=95, after=1)
+    blocked = step(control, fps=30, gpu=95, after=0.5)
+    second = step(control, fps=30, gpu=95, after=0.5)
 
     assert first.setpoint == 24
     assert (blocked.setpoint, blocked.changed) == (24, False)

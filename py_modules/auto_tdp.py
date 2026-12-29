@@ -96,7 +96,7 @@ class AutoTdpController:
         damper_factor=-0.1,
         max_step_up_w=4,
         max_step_down_w=1,
-        min_adjust_interval_s=2.0,
+        min_adjust_interval_s=1.0,
         probe_confirm_samples=3,
         plateau_settle_s=4.0,
     ):
