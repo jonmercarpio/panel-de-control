@@ -158,7 +158,6 @@ class AutoTdpController:
 
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         self._pending_apply_from = None
         self._probe_floor_w = None
         self._deferred_retarget = False
@@ -470,14 +469,12 @@ class AutoTdpController:
         if new_setpoint < previous:
             self._down_anchor_w = previous
             self._down_anchor_samples = 0
-            self._down_anchor_low_samples = 0
             self._clear_plateau()
             self._clear_recovery_evidence()
             return self._result("optimizing", "probe_down", previous)
 
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         if self._rise_stalls == 0:
             self._rise_anchor_w = previous
             self._rise_anchor_fps = self.fps
@@ -550,7 +547,6 @@ class AutoTdpController:
             self.setpoint = self._clamp(anchor)
             self._down_anchor_w = None
             self._down_anchor_samples = 0
-            self._down_anchor_low_samples = 0
         self._auto_w = float(self.setpoint)
         self._pending_apply_from = None
         self._reset_dipper()
@@ -608,7 +604,6 @@ class AutoTdpController:
             return self._result("holding", "stable", previous)
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         self._probe_floor_w = max(self._probe_floor_w or anchor, anchor)
         self.setpoint = self._clamp(anchor)
         self._auto_w = float(self.setpoint)
@@ -636,7 +631,6 @@ class AutoTdpController:
         self._stable_reported = False
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         return self._result("recovering", "fps_stale_recovery", previous)
 
     def _retarget_step(self, previous, now):
@@ -661,7 +655,6 @@ class AutoTdpController:
         self._last_recovery_at = now
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         self._stable_since = None
         self._stable_reported = False
         self._reset_dipper()
@@ -682,7 +675,6 @@ class AutoTdpController:
         self._pending_apply_from = None
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         self._stable_since = None
         self._stable_reported = False
         self._clear_plateau()
@@ -702,7 +694,6 @@ class AutoTdpController:
         self._probe_floor_w = None
         self._down_anchor_w = None
         self._down_anchor_samples = 0
-        self._down_anchor_low_samples = 0
         self._low_flags.clear()
         self._low_since = None
         self._pending_apply_from = None
@@ -744,6 +735,18 @@ class AutoTdpController:
                 signal_reason if signal_reason != "ok" else "fps_unavailable"
             )
             if self._down_anchor_w is not None:
+                if reason == "fps_stale":
+                    self._rollback_down_probe(previous, now)
+                    self.state = "paused"
+                    self.reason = reason
+                    return AutoTdpDecision(
+                        setpoint=self.setpoint,
+                        state="paused",
+                        reason=reason,
+                        changed=self.setpoint != previous,
+                        fps=None,
+                        target_fps=self.target_fps,
+                    )
                 return self._pause(reason, previous)
             if self._has_recent_low_fps_evidence(signal_reason, gpu, now):
                 if self._recovery_step_due(now):
@@ -801,13 +804,7 @@ class AutoTdpController:
                 self.fps
                 < self.target_fps - self._probe_regression_tolerance()
             ):
-                self._down_anchor_low_samples += 1
-                if self._down_anchor_low_samples >= 2:
-                    return self._rollback_down_probe(previous, now)
-                self._stable_since = None
-                self._stable_reported = False
-                return self._result("holding", "fps_dip", previous)
-            self._down_anchor_low_samples = 0
+                return self._rollback_down_probe(previous, now)
             self._down_anchor_samples += 1
             if self._down_anchor_samples >= self._probe_confirm_samples:
                 self._down_anchor_w = None

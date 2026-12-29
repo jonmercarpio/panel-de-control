@@ -232,7 +232,6 @@ def test_retarget_down_preserves_setpoint_and_clears_probe_floor():
     down = step(control, fps=119, gpu=95, after=1)
     assert down.setpoint == 23
     control.confirm_apply()
-    step(control, fps=58, gpu=95, after=1)
     rollback = step(control, fps=58, gpu=95, after=1)
     assert rollback.setpoint == 24
     assert control._probe_floor_w == 24
@@ -278,8 +277,6 @@ def test_failed_down_step_rolls_back_one_watt_and_locks_the_floor():
     assert lowered.setpoint == 23
     control.confirm_apply()
 
-    first_low = step(control, fps=58, gpu=95, after=1)
-    assert (first_low.setpoint, first_low.reason) == (23, "fps_dip")
     rollback = step(control, fps=58, gpu=95, after=1)
     assert (rollback.setpoint, rollback.state, rollback.reason) == (
         24,
@@ -300,7 +297,6 @@ def test_probe_floor_still_allows_upward_recovery():
     control = controller(initial=24, minimum=5, maximum=75, target=60)
     step(control, fps=119, gpu=95, after=1)
     control.confirm_apply()
-    step(control, fps=58, gpu=95, after=1)
     step(control, fps=58, gpu=95, after=1)
     control.confirm_apply()
 
@@ -327,6 +323,8 @@ def test_signal_loss_during_unconfirmed_probe_restores_stable_tdp():
     )
     assert paused.reason == "fps_stale"
     assert control._probe_floor_w == 24
+    # A stale sample during a probe should not discard gameplay qualification.
+    assert control._gameplay_qualified is True
 
 
 def test_rejected_apply_restores_previous_setpoint_and_pauses():
@@ -547,7 +545,6 @@ def test_failed_probe_floor_is_cleared_by_retarget():
         lowered = step(control, fps=119, gpu=70, after=2)
     assert lowered.setpoint == 5
     control.confirm_apply()
-    step(control, fps=59, gpu=70, after=1)
     rollback = step(control, fps=59, gpu=70, after=1)
     assert rollback.reason == "probe_regressed"
     assert control._probe_floor_w >= 5
