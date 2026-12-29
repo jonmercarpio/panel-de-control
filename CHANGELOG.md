@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.0...panel-de-control-v0.113.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** remove last-stable recovery hint ([b39bc8a](https://github.com/jonmercarpio/panel-de-control/commit/b39bc8a749ae7ca0a43ab67e9c6973af00faf953))
+
 ## [0.113.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.3...panel-de-control-v0.113.0) (2026-12-29)
 
 
