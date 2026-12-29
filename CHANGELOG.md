@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.1...panel-de-control-v0.113.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** learn recovery target from stable FPS history ([d290cab](https://github.com/jonmercarpio/panel-de-control/commit/d290cababe788cac6007f539cdaddd92982e685e))
+
 ## [0.113.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.0...panel-de-control-v0.113.1) (2026-12-29)
 
 
