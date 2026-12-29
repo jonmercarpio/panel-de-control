@@ -953,6 +953,68 @@ def test_retarget_down_preserves_the_setpoint_and_clears_the_probe_floor():
     assert control._probe_floor_w is None
 
 
+def test_retarget_deferred_through_ui_applies_on_first_fresh_sample():
+    control = controller(
+        initial=11,
+        minimum=5,
+        maximum=75,
+        target=60,
+        warmup_s=0,
+        qualification_s=0,
+    )
+    step(control, fps=60.0)
+    deferred = control.retarget(100, immediate=False)
+    control.hold("ui_active")
+    resumed = step(control, fps=70.0, after=1)
+
+    assert (deferred.setpoint, deferred.changed, deferred.reason) == (
+        11,
+        False,
+        "retarget",
+    )
+    assert control._deferred_retarget is False
+    assert (resumed.setpoint, resumed.state, resumed.reason) == (
+        16,
+        "recovering",
+        "fps_below_target",
+    )
+
+
+def test_rise_step_uses_smoothed_fps_against_a_transient_dip():
+    control = controller(
+        initial=11,
+        minimum=5,
+        maximum=75,
+        target=60,
+        warmup_s=0,
+        qualification_s=0,
+    )
+    step(control, fps=70.0)
+    step(control, fps=70.0, after=1)
+    step(control, fps=64.0, after=1)
+
+    decision = control.retarget(100)
+
+    # Median of [70, 70, 64] is 70: +6 W, not the +7 W the raw 64 FPS dip would give.
+    assert decision.setpoint == 17
+
+
+def test_probe_down_steps_faster_with_large_fps_headroom():
+    control = controller(
+        initial=17,
+        minimum=5,
+        maximum=75,
+        target=60,
+        warmup_s=0,
+        stable_s=1,
+        qualification_s=0,
+    )
+    step(control, fps=119.0)
+    probe = step(control, fps=119.0, after=1)
+
+    assert (probe.setpoint, probe.reason) == (14, "probe_down")
+
+
 def test_plateau_resumes_when_fps_falls_below_the_held_level():
     control = controller(
         initial=9,
@@ -970,7 +1032,7 @@ def test_plateau_resumes_when_fps_falls_below_the_held_level():
     raised = step(control, fps=52.0, gpu=70, after=4)
 
     assert resumed.setpoint == 9
-    assert raised.setpoint == 13
+    assert raised.setpoint == 12
     assert raised.reason == "fps_below_target"
 
 

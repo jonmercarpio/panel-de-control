@@ -7522,7 +7522,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             )
             if can_retarget:
                 controller = self._auto_controller
-                decision = controller.retarget(target)
+                decision = controller.retarget(target, immediate=not self._ui_active)
                 context = self._auto_context
                 self._auto_context = (
                     context[0],

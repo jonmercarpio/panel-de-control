@@ -1359,6 +1359,26 @@ def test_initial_edit_still_reseeds_the_session(Plugin):
     assert p._auto_seed_source == "initial"
 
 
+def test_target_edit_while_ui_active_defers_the_step(Plugin):
+    p = Plugin()
+    p._init()
+    p._current_appid = "g"
+    p._tdp_profiles.set_auto_config("game", 70, 5, appid="g")
+    p._tdp_profiles.set_auto_tdp("game", True, appid="g")
+    controller, _created = p._ensure_auto_session(True)
+    controller.setpoint = 11
+    controller.fps = 64.0
+    p._auto_setpoint = 11
+    p._ui_active = True
+
+    asyncio.run(p.set_auto_tdp_config(100, 5, "game", "g", "g"))
+
+    assert p._auto_controller is controller
+    assert controller.target_fps == 100
+    assert p._auto_setpoint == 11
+    assert controller._deferred_retarget is True
+
+
 def test_target_edit_retargets_the_live_controller_and_raises_immediately(Plugin):
     p = Plugin()
     p._init()

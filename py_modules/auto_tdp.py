@@ -174,6 +174,8 @@ class AutoTdpController:
         self._last_fresh_at = None
         self._stale_pending = False
         self._fps_window = deque(maxlen=32)
+        self._recent_fps = deque(maxlen=5)
+        self._deferred_retarget = False
         self.state = "warming"
         self.reason = "starting"
         self.fps = None
@@ -192,10 +194,11 @@ class AutoTdpController:
         self._clear_plateau()
         return kept
 
-    def retarget(self, target_fps):
+    def retarget(self, target_fps, immediate=True):
         """Apply a new FPS target in place, preserving the live session."""
         previous = self.setpoint
         old_target = self.target_fps
+        self._deferred_retarget = False
         self.target_fps = max(1, int(target_fps))
         self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
@@ -221,6 +224,9 @@ class AutoTdpController:
             and self.fps is not None
             and self.target_fps - self.fps > 2.0
         ):
+            if not immediate:
+                self._deferred_retarget = True
+                return self._result("holding", "retarget", previous)
             now = self._clock()
             step = self._rise_step(self.target_fps - self.fps)
             self._rise_anchor_w = self.setpoint
@@ -344,12 +350,19 @@ class AutoTdpController:
         self._clear_recovery_evidence()
         return self._result("paused", reason, previous)
 
+    def _smoothed_fps(self):
+        if self._recent_fps:
+            ordered = sorted(self._recent_fps)
+            return ordered[len(ordered) // 2]
+        return self.fps
+
     def _rise_step(self, deficit):
-        """Size a rise by the current watts-per-FPS ratio instead of a fixed jump."""
+        """Size a rise by the smoothed watts-per-FPS ratio instead of a fixed jump."""
         if deficit < self._urgent_deficit_fps:
             return 1
-        if self.fps is not None and self.fps > 0 and self.setpoint > 0:
-            watts_per_fps = self.setpoint / self.fps
+        fps = self._smoothed_fps()
+        if fps is not None and fps > 0 and self.setpoint > 0:
+            watts_per_fps = self.setpoint / fps
         else:
             watts_per_fps = self._rise_watts_per_fps
         wanted = math.ceil(deficit * watts_per_fps)
@@ -528,6 +541,7 @@ class AutoTdpController:
             self._active_since = None
         self._stale_pending = False
         self._last_fresh_at = now
+        self._recent_fps.append(self.fps)
 
         if self._load_increased(gpu):
             self._clear_recovery_evidence()
@@ -536,6 +550,16 @@ class AutoTdpController:
         deficit = self.target_fps - self.fps
         if deficit > 2.0:
             self._last_low_fps_at = now
+            if self._deferred_retarget:
+                self._deferred_retarget = False
+                step = self._rise_step(deficit)
+                self._last_rise_at = now
+                self._low_flags.clear()
+                self._low_since = None
+                self._rise_anchor_w = previous
+                self._rise_anchor_fps = self.fps
+                self._rise_check = (now, self.fps)
+                return self._recover(previous, now, step=step)
             if self._plateau_active:
                 if self.fps < self._plateau_fps - self._plateau_drop_tolerance():
                     self._clear_plateau()
@@ -704,9 +728,16 @@ class AutoTdpController:
             return self._result("holding", "at_minimum", previous)
         if self._probe_floor_w is not None and self.setpoint <= self._probe_floor_w:
             return self._result("holding", "probe_floor", previous)
+        down_step = 1
+        fps = self._smoothed_fps()
+        if fps is not None and fps > 0 and self.setpoint > 0:
+            headroom = fps - self.target_fps
+            if headroom >= max(10.0, self.target_fps * 0.75):
+                estimate = math.ceil(headroom * self.setpoint / fps)
+                down_step = max(1, min(3, estimate))
         self._probe_from = self.setpoint
         self._probe_baseline_fps = sum(values) / len(values)
-        self.setpoint = self._clamp(self.setpoint - 1)
+        self.setpoint = self._clamp(self.setpoint - down_step)
         self._settle_since = now
         self._settle_samples = 0
         self._cooldown_until = 0.0
