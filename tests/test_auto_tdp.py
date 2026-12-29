@@ -255,6 +255,31 @@ def test_target_is_a_minimum_with_a_hold_band_above_it():
     assert (lowered.setpoint, lowered.reason) == (23, "probe_down")
 
 
+def test_urgent_deficit_restores_the_last_stable_setpoint_immediately():
+    control = controller(
+        initial=24,
+        minimum=5,
+        maximum=75,
+        target=60,
+        stable_s=1,
+    )
+    step(control, fps=64, gpu=95)
+    stable = step(control, fps=64, gpu=95, after=1)
+    assert stable.reason == "probe_stable"
+    assert control._last_stable_w == 24
+
+    for _ in range(4):
+        step(control, fps=100, gpu=95, after=1)
+    assert control.setpoint == 20
+
+    restored = step(control, fps=50, gpu=95, after=1)
+    assert (restored.setpoint, restored.state, restored.reason) == (
+        24,
+        "recovering",
+        "fps_below_target",
+    )
+
+
 def test_low_fps_recovery_marks_the_failed_setpoint_as_a_floor():
     control = controller(initial=23, minimum=5, maximum=75, target=60)
 
