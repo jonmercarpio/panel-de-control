@@ -3,9 +3,29 @@
 ## [0.112.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.1...panel-de-control-v0.112.2) (2026-12-29)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** restore last stable setpoint on urgent drop ([6cd2176](https://github.com/jonmercarpio/panel-de-control/commit/6cd2176588a640056340e2a0f8e908462317d986))
+* **auto‑tdp:** restaura el punto de consigna estable anterior al primer muestreo con caída urgente de FPS.
+
+### English
+
+* **auto-tdp:** restore the last stable setpoint on the first urgent low-FPS sample.
+
+### Italiano
+
+* **auto-tdp:** ripristina il setpoint stabile precedente al primo campione con calo urgente di FPS.
+
+### Deutsch
+
+* **auto-tdp:** stellt den letzten stabilen Sollwert beim ersten dringenden FPS-Einbruch wieder her.
+
+### Português (Brasil)
+
+* **auto-tdp:** restaura o último setpoint estável na primeira amostra de queda urgente de FPS.
+
+### Français
+
+* **auto-tdp:** restaure la dernière consigne stable dès le premier échantillon de chute urgente des FPS.
 
 ## [0.112.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.0...panel-de-control-v0.112.1) (2026-12-29)
 
