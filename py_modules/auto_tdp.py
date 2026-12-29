@@ -176,6 +176,9 @@ class AutoTdpController:
     def _down_margin_fps(self):
         return max(3.0, min(5.0, self.target_fps * 0.08))
 
+    def _floor_unlock_margin_fps(self):
+        return max(6.0, min(12.0, self.target_fps * 0.15))
+
     def _smoothed_fps(self):
         if self._recent_fps:
             ordered = sorted(self._recent_fps)
@@ -784,6 +787,12 @@ class AutoTdpController:
             self._active_since = now
         if now - self._active_since < self._warmup_s:
             return self._result("warming", "warming", previous)
+        if (
+            self._probe_floor_w is not None
+            and self.fps
+            >= self.target_fps + self._floor_unlock_margin_fps()
+        ):
+            self._probe_floor_w = None
         return self._run_control(
             previous,
             now,

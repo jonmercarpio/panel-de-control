@@ -260,12 +260,16 @@ def test_low_fps_recovery_marks_the_failed_setpoint_as_a_floor():
 
     hitch = step(control, fps=57, gpu=95)
     raised = step(control, fps=57, gpu=95, after=1)
-    stayed = step(control, fps=70, gpu=95, after=1)
+    stayed = step(control, fps=64, gpu=95, after=1)
 
     assert (hitch.setpoint, hitch.reason) == (23, "fps_dip")
     assert (raised.setpoint, raised.reason) == (24, "fps_below_target")
     assert control._probe_floor_w == 24
     assert (stayed.setpoint, stayed.reason) == (24, "probe_floor")
+
+    unlocked = step(control, fps=75, gpu=95, after=1)
+    assert control._probe_floor_w is None
+    assert (unlocked.setpoint, unlocked.reason) == (23, "probe_down")
 
 
 def test_failed_down_step_rolls_back_one_watt_and_locks_the_floor():
@@ -285,7 +289,7 @@ def test_failed_down_step_rolls_back_one_watt_and_locks_the_floor():
     assert control._probe_floor_w == 24
 
     for _ in range(6):
-        held = step(control, fps=119, gpu=95, after=2)
+        held = step(control, fps=64, gpu=95, after=2)
         assert held.setpoint == 24
     assert held.reason == "probe_floor"
     assert control._probe_floor_w == 24
