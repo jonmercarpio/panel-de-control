@@ -3,9 +3,29 @@
 ## [0.110.5](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.4...panel-de-control-v0.110.5) (2026-12-29)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** smooth retargeting, ratio steps and downward probes ([9db4245](https://github.com/jonmercarpio/panel-de-control/commit/9db424557ddf9cdd27b69fb154050007b29938f0))
+* **auto‑tdp:** suaviza el recambio de objetivo, los pasos por ratio y el sondeo descendente.
+
+### English
+
+* **auto-tdp:** smooth retargeting, ratio-based steps and downward probes.
+
+### Italiano
+
+* **auto-tdp:** rende più fluidi il cambio obiettivo, i passi basati sul rapporto e il sondaggio verso il basso.
+
+### Deutsch
+
+* **auto-tdp:** glättet Zielwechsel, verhältnisbasierte Schritte und Abwärtssondierung.
+
+### Português (Brasil)
+
+* **auto-tdp:** suaviza a troca de meta, os passos por proporção e a sondagem descendente.
+
+### Français
+
+* **auto-tdp:** lisse le changement de cible, les pas selon le ratio et la sonde descendante.
 
 ## [0.110.4](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.3...panel-de-control-v0.110.4) (2026-12-28)
 
