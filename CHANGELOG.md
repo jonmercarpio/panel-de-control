@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.111.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.2...panel-de-control-v0.111.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** remove stale-signal power bump ([cf7f71b](https://github.com/jonmercarpio/panel-de-control/commit/cf7f71b44604f4db7bc8a08a837190a961e9f4b8))
+
 ## [0.111.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.1...panel-de-control-v0.111.2) (2026-12-29)
 
 
