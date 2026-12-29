@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.112.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.3...panel-de-control-v0.112.0) (2026-12-29)
+
+
+### Features
+
+* **auto-tdp:** treat target FPS as a floor with hold band ([bc17d41](https://github.com/jonmercarpio/panel-de-control/commit/bc17d415555b03c4fcbe4cd51c989bdc0177e5c9))
+
 ## [0.111.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.2...panel-de-control-v0.111.3) (2026-12-29)
 
 
