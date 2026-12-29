@@ -219,7 +219,7 @@ def test_loop_never_persists_its_dynamic_drop(Plugin, monkeypatch):
     p._init()
     p._current_appid = "g"
     p._tdp_profiles.set_pl1("game", 22, appid="g")
-    reads = [{"fps": 40, "gpu_busy": 70, "watts": 20} for _ in range(12)]
+    reads = [{"fps": 50, "gpu_busy": 70, "watts": 20} for _ in range(12)]
     _run_loop_ticks(p, reads, monkeypatch)
     assert p._auto_setpoint < 22
     assert p._tdp_backend._applied == p._auto_setpoint
@@ -273,7 +273,7 @@ def test_signal_loss_reapplies_the_unconfirmed_down_step(
     p._current_appid = "g"
     p._tdp_profiles.set_pl1("game", 20, appid="g")
     reads = [
-        {"fps": 40, "gpu_busy": 80, "watts": 18} for _ in range(8)
+        {"fps": 50, "gpu_busy": 80, "watts": 18} for _ in range(8)
     ] + [{"reason": "fps_stale", "gpu_busy": 0, "watts": 0}]
 
     _run_loop_ticks(p, reads, monkeypatch)
@@ -304,7 +304,7 @@ def test_unconfirmed_probe_is_rolled_back_and_never_learned(
     p._tdp_backend.set_levels = set_levels
     learned = []
     p._auto_learning.record = lambda *_args, **_kwargs: learned.append(True)
-    reads = [{"fps": 40, "gpu_busy": 80, "watts": 18} for _ in range(6)]
+    reads = [{"fps": 50, "gpu_busy": 80, "watts": 18} for _ in range(4)]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
@@ -330,7 +330,7 @@ def test_loop_does_not_learn_while_setpoint_is_still_stepping(
         return True
 
     p._auto_learning.record = record
-    reads = [{"fps": 40, "gpu_busy": 80, "watts": 18} for _ in range(10)]
+    reads = [{"fps": 50, "gpu_busy": 80, "watts": 18} for _ in range(10)]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
@@ -360,11 +360,8 @@ def test_failed_hardware_rollback_keeps_retry_aimed_at_safe_setpoint(
 
     p._tdp_backend.set_levels = set_levels
     reads = [
-        {"fps": 40, "gpu_busy": 80, "watts": 6} for _ in range(8)
-    ] + [
-        {"fps": 39, "gpu_busy": 80, "watts": 5},
-        {"fps": 39, "gpu_busy": 80, "watts": 5},
-    ]
+        {"fps": 50, "gpu_busy": 80, "watts": 6} for _ in range(4)
+    ] + [{"fps": 39, "gpu_busy": 80, "watts": 5}]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
@@ -1312,7 +1309,7 @@ def test_loop_optimizes_low_demand_workload_after_qualification(
     p._init()
     p._current_appid = "g"
     p._tdp_profiles.set_pl1("game", 13, appid="g")
-    reads = [{"fps": 60, "gpu_busy": 8, "watts": 6} for _ in range(13)]
+    reads = [{"fps": 70, "gpu_busy": 8, "watts": 6} for _ in range(13)]
     _run_loop_ticks(p, reads, monkeypatch)
     assert p._auto_setpoint < 13
     assert p._tdp_profiles.effective("g")["pl1"] == 13

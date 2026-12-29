@@ -245,29 +245,27 @@ def test_retarget_down_preserves_setpoint_and_clears_probe_floor():
     assert (lowered.setpoint, lowered.reason) == (23, "probe_down")
 
 
-def test_dipper_gently_probes_down_when_fps_sits_on_target():
-    clock = Clock()
-    control = AutoTdpController(
-        initial_w=24,
-        min_w=5,
-        max_w=75,
-        target_fps=60,
-        clock=clock,
-        warmup_s=0,
-        qualification_s=0,
-        stable_s=30,
-        min_adjust_interval_s=2.0,
-    )
+def test_target_is_a_minimum_with_a_hold_band_above_it():
+    control = controller(initial=24, minimum=5, maximum=75, target=60)
 
-    decisions = []
-    for _ in range(7):
-        clock.advance(1)
-        decisions.append(
-            control.step(fps=60.0, signal_reason="ok", gpu_busy=95)
-        )
+    held = step(control, fps=64, gpu=95, after=1)
+    assert (held.setpoint, held.changed) == (24, False)
 
-    assert any(decision.reason == "probe_down" for decision in decisions)
-    assert min(decision.setpoint for decision in decisions) < 24
+    lowered = step(control, fps=70, gpu=95, after=1)
+    assert (lowered.setpoint, lowered.reason) == (23, "probe_down")
+
+
+def test_low_fps_recovery_marks_the_failed_setpoint_as_a_floor():
+    control = controller(initial=23, minimum=5, maximum=75, target=60)
+
+    hitch = step(control, fps=57, gpu=95)
+    raised = step(control, fps=57, gpu=95, after=1)
+    stayed = step(control, fps=70, gpu=95, after=1)
+
+    assert (hitch.setpoint, hitch.reason) == (23, "fps_dip")
+    assert (raised.setpoint, raised.reason) == (24, "fps_below_target")
+    assert control._probe_floor_w == 24
+    assert (stayed.setpoint, stayed.reason) == (24, "probe_floor")
 
 
 def test_failed_down_step_rolls_back_one_watt_and_locks_the_floor():
@@ -439,12 +437,12 @@ def test_low_demand_game_qualifies_slowly_then_gently_lowers_tdp():
         low_load_qualification_s=60,
     )
 
-    assert step(control, fps=60, gpu=8).reason == "awaiting_gameplay"
-    assert step(control, fps=60, gpu=9, after=59).reason == "awaiting_gameplay"
-    qualified = step(control, fps=60, gpu=8, after=1)
-    results = [step(control, fps=60, gpu=8, after=1) for _ in range(8)]
+    assert step(control, fps=70, gpu=8).reason == "awaiting_gameplay"
+    assert step(control, fps=70, gpu=9, after=59).reason == "awaiting_gameplay"
+    qualified = step(control, fps=70, gpu=8, after=1)
+    results = [step(control, fps=70, gpu=8, after=1) for _ in range(8)]
 
-    assert qualified.reason == "stable"
+    assert qualified.reason in {"stable", "probe_down"}
     assert min(result.setpoint for result in results) < 15
     assert any(result.reason == "probe_down" for result in results)
 
@@ -479,9 +477,9 @@ def test_low_load_session_restores_starting_tdp_when_demand_returns():
         stable_s=30,
         low_load_qualification_s=0,
     )
-    step(control, fps=60, gpu=8)
+    step(control, fps=70, gpu=8)
     for _ in range(7):
-        lowered = step(control, fps=60, gpu=9, after=1)
+        lowered = step(control, fps=70, gpu=9, after=1)
     assert lowered.setpoint < 15
     control.confirm_apply()
 

@@ -126,10 +126,7 @@ class AutoTdpController:
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
         self._plateau_stall_limit = 3
 
-        self._fps_history = deque(maxlen=6)
         self._recent_fps = deque(maxlen=5)
-        self._setpoint_met_counter = 0
-        self._small_dip_counter = 0
         self._prev_fps = None
         self._last_control_at = None
         self._last_adjust_at = -math.inf
@@ -176,16 +173,14 @@ class AutoTdpController:
     def _probe_regression_tolerance(self):
         return max(0.5, self.target_fps * 0.015)
 
+    def _down_margin_fps(self):
+        return max(3.0, min(5.0, self.target_fps * 0.08))
+
     def _smoothed_fps(self):
         if self._recent_fps:
             ordered = sorted(self._recent_fps)
             return ordered[len(ordered) // 2]
         return self.fps
-
-    def _reset_dipper(self):
-        self._fps_history.clear()
-        self._setpoint_met_counter = 0
-        self._small_dip_counter = 0
 
     def _reset_control_tracking(self):
         self._prev_fps = None
@@ -294,46 +289,13 @@ class AutoTdpController:
         self._last_control_at = now
         return delta, dt
 
-    def _average_history(self, count):
-        if not self._fps_history:
-            return 0.0
-        recent = list(self._fps_history)[-count:]
-        return sum(recent) / len(recent)
-
-    def _dipper(self):
-        """Gently nudge power down when FPS sits steadily at the target."""
-        fps = self.fps
-        target = self.target_fps
-        self._fps_history.append(fps)
-        band = max(1.0, target * 0.015)
-        if target - band <= fps <= target + band:
-            self._setpoint_met_counter += 1
-            avg3 = self._average_history(3)
-            if (
-                3 <= self._setpoint_met_counter < 6
-                and target - 0.5 <= avg3 <= target + 0.1
-            ):
-                self._small_dip_counter += 1
-                return target + 0.5 - fps
-            avg_all = self._average_history(self._fps_history.maxlen)
-            if (
-                self._small_dip_counter >= 3
-                and target - 0.5 <= avg_all <= target + 0.1
-            ):
-                self._setpoint_met_counter = 6
-                return target + 1.5 - fps
-        else:
-            self._setpoint_met_counter = 0
-            self._small_dip_counter = 0
-        return 0.0
-
-    def _calculate_error(self, dipper):
-        error = self.target_fps - self.fps - dipper
+    def _calculate_error(self):
+        error = self.target_fps - self.fps
         lower = -100.0 if self.fps >= self.target_fps * 2.5 else -5.0
         return max(lower, min(15.0, error))
 
-    def _control_proposal(self, dipper, delta_fps, dt):
-        error = self._calculate_error(dipper)
+    def _control_proposal(self, delta_fps, dt):
+        error = self._calculate_error()
         ratio_fps = self._smoothed_fps() or self.fps
         ratio_fps = max(5.0, min(float(ratio_fps), 500.0))
         current_fps = max(5.0, min(float(self.fps), 500.0))
@@ -381,12 +343,11 @@ class AutoTdpController:
         previous,
         now,
         *,
-        dipper,
         delta_fps,
         dt,
         minimum_up=False,
     ):
-        proposed = self._control_proposal(dipper, delta_fps, dt)
+        proposed = self._control_proposal(delta_fps, dt)
         floor = self._probe_floor_w
         floor_blocked = False
         lower_bound = float(self.min_w)
@@ -405,6 +366,12 @@ class AutoTdpController:
         if floor is not None and desired < floor:
             desired = self._clamp(floor)
             proposed = max(proposed, float(floor))
+        if (
+            desired < previous
+            and self.fps <= self.target_fps + self._down_margin_fps()
+        ):
+            self._auto_w = float(previous)
+            return self._holding_decision(previous, now, floor_blocked)
         if minimum_up and desired <= previous and previous < self.max_w:
             desired = min(self.max_w, previous + 1)
             proposed = max(proposed, float(desired))
@@ -447,6 +414,10 @@ class AutoTdpController:
 
         self._down_anchor_w = None
         self._down_anchor_samples = 0
+        self._probe_floor_w = max(
+            self._probe_floor_w or 0,
+            self._clamp(previous + 1),
+        )
         if self._rise_stalls == 0:
             self._rise_anchor_w = previous
             self._rise_anchor_fps = self.fps
@@ -520,7 +491,6 @@ class AutoTdpController:
             self._down_anchor_samples = 0
         self._auto_w = float(self.setpoint)
         self._pending_apply_from = None
-        self._reset_dipper()
         self._reset_control_tracking()
         self._low_flags.clear()
         self._low_since = None
@@ -539,7 +509,6 @@ class AutoTdpController:
 
     def _hold(self, reason, previous):
         self._auto_w = float(self.setpoint)
-        self._reset_dipper()
         self._reset_control_tracking()
         self._low_flags.clear()
         self._low_since = None
@@ -554,7 +523,6 @@ class AutoTdpController:
         self._auto_w = float(self.setpoint)
         self._pending_apply_from = previous if self.setpoint != previous else None
         self._last_adjust_at = now
-        self._reset_dipper()
         self._reset_control_tracking()
         self._stable_since = None
         self._stable_reported = False
@@ -578,7 +546,6 @@ class AutoTdpController:
         self._auto_w = float(self.setpoint)
         self._pending_apply_from = None
         self._last_adjust_at = now
-        self._reset_dipper()
         self._reset_control_tracking()
         self._stable_since = None
         self._stable_reported = False
@@ -610,7 +577,6 @@ class AutoTdpController:
         self._down_anchor_samples = 0
         self._stable_since = None
         self._stable_reported = False
-        self._reset_dipper()
         self._clear_plateau()
         if self._rise_stalls == 0:
             self._rise_anchor_w = previous
@@ -631,7 +597,6 @@ class AutoTdpController:
         self._stable_since = None
         self._stable_reported = False
         self._clear_plateau()
-        self._reset_dipper()
         self._reset_control_tracking()
         return kept
 
@@ -652,7 +617,6 @@ class AutoTdpController:
         self._pending_apply_from = None
         self._stable_since = None
         self._stable_reported = False
-        self._reset_dipper()
         self._reset_control_tracking()
         self._auto_w = float(self.setpoint)
         if (
@@ -719,7 +683,6 @@ class AutoTdpController:
             and self._last_fresh_at is not None
             and now - self._last_fresh_at > self._stale_progress_s
         ):
-            self._reset_dipper()
             self._reset_control_tracking()
             self._reset_qualification_candidates()
             self._gameplay_qualified = False
@@ -740,7 +703,6 @@ class AutoTdpController:
             self._deferred_retarget = False
 
         delta_fps, dt = self._advance_fps_tracking(now)
-        dipper = self._dipper()
 
         if self._down_anchor_w is not None:
             if (
@@ -794,7 +756,6 @@ class AutoTdpController:
             return self._run_control(
                 previous,
                 now,
-                dipper=0.0,
                 delta_fps=delta_fps,
                 dt=dt,
                 minimum_up=True,
@@ -826,7 +787,6 @@ class AutoTdpController:
         return self._run_control(
             previous,
             now,
-            dipper=dipper,
             delta_fps=delta_fps,
             dt=dt,
         )
