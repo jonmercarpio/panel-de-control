@@ -1,6 +1,6 @@
 import pytest
 
-from auto_tdp import AutoTdpController
+from auto_tdp import AutoTdpController, TdpFpsHistory
 
 
 class Clock:
@@ -275,6 +275,39 @@ def test_urgent_deficit_restores_the_last_stable_setpoint_immediately():
     restored = step(control, fps=50, gpu=95, after=1)
     assert (restored.setpoint, restored.state, restored.reason) == (
         24,
+        "recovering",
+        "fps_below_target",
+    )
+
+
+def test_tdp_fps_history_estimates_fps_for_each_wattage():
+    history = TdpFpsHistory()
+    history.record(15, 60.0)
+    history.record(15, 62.0)
+    history.record(25, 80.0)
+
+    assert history.estimate_fps(15) == 61.0
+    assert history.estimate_fps(25) == 80.0
+    assert history.estimate_fps(20) == 70.5
+    assert history.watts_for_target(75, 5, 75) == 25
+
+
+def test_urgent_recovery_uses_historical_wattage_for_target():
+    control = controller(
+        initial=15,
+        minimum=5,
+        maximum=75,
+        target=70,
+    )
+    control._gameplay_qualified = True
+    control._gameplay_gpu_baseline = 95.0
+    control._tdp_fps_history.record(27, 72.0)
+
+    recovered = step(control, fps=41, gpu=95, after=1)
+
+    # Live ratio predicts ~25 W, history knows 27 W previously held 70+ FPS.
+    assert recovered.setpoint == 27
+    assert (recovered.state, recovered.reason) == (
         "recovering",
         "fps_below_target",
     )

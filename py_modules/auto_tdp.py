@@ -1,6 +1,7 @@
 from collections import deque
 from dataclasses import dataclass
 import math
+import statistics
 import time
 
 BOOST_DEADBAND_W = 1
@@ -71,6 +72,73 @@ class AutoTdpDecision:
         }
 
 
+class TdpFpsHistory:
+    """Bounded history of observed setpoint/FPS pairs for response estimates."""
+
+    def __init__(self, max_samples=256, per_watt=8):
+        self._samples = deque(maxlen=max_samples)
+        self._per_watt = max(1, int(per_watt))
+        self._buckets = {}
+
+    def record(self, watts, fps):
+        if watts is None or fps is None:
+            return
+        try:
+            watt_value = int(watts)
+            fps_value = float(fps)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(fps_value) or fps_value <= 0:
+            return
+        bucket = self._buckets.setdefault(
+            watt_value,
+            deque(maxlen=self._per_watt),
+        )
+        bucket.append(fps_value)
+        self._samples.append((watt_value, fps_value))
+
+    def _bucket_fps(self, watts):
+        bucket = self._buckets.get(int(watts))
+        if not bucket:
+            return None
+        return float(statistics.median(bucket))
+
+    def estimate_fps(self, watts):
+        exact = self._bucket_fps(watts)
+        if exact is not None:
+            return exact
+        keys = sorted(self._buckets)
+        if not keys:
+            return None
+        target = int(watts)
+        lower = [key for key in keys if key <= target]
+        upper = [key for key in keys if key >= target]
+        if lower and upper:
+            low_w, high_w = lower[-1], upper[0]
+            low_fps = self._bucket_fps(low_w)
+            high_fps = self._bucket_fps(high_w)
+            if high_w == low_w:
+                return low_fps
+            span = high_w - low_w
+            ratio = (target - low_w) / span
+            return low_fps + (high_fps - low_fps) * ratio
+        if lower:
+            return self._bucket_fps(lower[-1])
+        return self._bucket_fps(upper[0])
+
+    def watts_for_target(self, target_fps, min_w, max_w):
+        for watts in sorted(self._buckets):
+            if watts < min_w or watts > max_w:
+                continue
+            value = self._bucket_fps(watts)
+            if value is not None and value >= target_fps:
+                return watts
+        return None
+
+    def samples(self):
+        return list(self._samples)
+
+
 class AutoTdpController:
     """Rate-limited proportional Auto-TDP controller with a derivative damper."""
 
@@ -129,6 +197,7 @@ class AutoTdpController:
         self._plateau_stall_limit = 3
 
         self._recent_fps = deque(maxlen=5)
+        self._tdp_fps_history = TdpFpsHistory()
         self._prev_fps = None
         self._last_control_at = None
         self._last_adjust_at = -math.inf
@@ -458,6 +527,13 @@ class AutoTdpController:
         target = estimate
         if self._last_stable_w is not None and self._last_stable_w > previous:
             target = max(target, self._last_stable_w)
+        history_target = self._tdp_fps_history.watts_for_target(
+            self.target_fps,
+            self.min_w,
+            self.max_w,
+        )
+        if history_target is not None and history_target > previous:
+            target = max(target, history_target)
         target = min(target, previous + self._max_urgent_up_w)
         target = self._clamp(target)
         if target <= previous:
@@ -753,6 +829,10 @@ class AutoTdpController:
         self._stale_pending = False
         self._last_fresh_at = now
         self._recent_fps.append(self.fps)
+        if self._gameplay_qualified and (
+            gpu is None or gpu >= self._qualification_gpu
+        ):
+            self._tdp_fps_history.record(self.setpoint, self.fps)
 
         if self._load_increased(gpu):
             return self._restore_starting_tdp(previous, now)
