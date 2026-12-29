@@ -1503,10 +1503,6 @@ def test_auto_tick_uses_the_real_xe_reader_to_qualify_gameplay(Plugin, tmp_path)
         }
 
     p._gamescope_stats.read = read_stats
-    controller, _created = p._ensure_auto_session(on_ac=True)
-    controller._qualification_s = 0
-    controller._low_load_qualification_s = 0
-    controller._warmup_s = 0
 
     asyncio.run(p._auto_tick())
     assert p._auto_status["reason"] == "awaiting_gameplay"
@@ -1515,6 +1511,21 @@ def test_auto_tick_uses_the_real_xe_reader_to_qualify_gameplay(Plugin, tmp_path)
     asyncio.run(p._auto_tick())
 
     assert p._auto_status["reason"] == "stable"
+
+
+def test_auto_controller_wired_with_faster_step_up_cap(Plugin):
+    # The production session opts into a 6 W non-urgent up-step (vs the 4 W
+    # controller default) so load increases recover faster without widening the
+    # urgent jump or touching the down-step/floor safety rails.
+    p = Plugin()
+    p._init()
+    p._set_current_appid("42")
+    p._tdp_profiles.set_auto_config("global", 60, 17)
+    p._tdp_profiles.set_auto_tdp("global", True)
+
+    controller, _created = p._ensure_auto_session(on_ac=True)
+
+    assert controller._up_step_w == 6
 
 
 def test_auto_tick_does_not_block_event_loop_while_stopping_stats(Plugin):
@@ -1770,9 +1781,9 @@ def test_auto_tick_uses_each_fps_sample_only_once(Plugin):
     first_calls = p._tdp_backend.set_levels_calls
     second = asyncio.run(p._auto_tick())
 
-    assert first["reason"] == "fps_dip"
+    assert first["reason"] == "fps_below_target"
     assert second == first
-    assert p._auto_setpoint == 16
+    assert p._auto_setpoint == 21
     assert first_calls == 1
     assert p._tdp_backend.set_levels_calls == first_calls
 

@@ -168,10 +168,6 @@ def test_xe_signal_lets_auto_tdp_leave_qualification_and_adjust_down(tmp_path):
         max_w=30,
         target_fps=60,
         clock=lambda: now,
-        warmup_s=0,
-        stable_s=1,
-        qualification_s=0,
-        low_load_qualification_s=0,
     )
 
     waiting = controller.step(

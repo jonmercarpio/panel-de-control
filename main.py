@@ -6765,7 +6765,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             min_w=minimum,
             max_w=active,
             target_fps=config["target_fps"],
-            min_adjust_interval_s=1.0,
+            min_interval_s=1.0,
+            up_step_w=6,
         )
         self._auto_context = context
         self._auto_setpoint = self._auto_controller.setpoint
@@ -7318,9 +7319,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def _auto_loop(self) -> None:
         while True:
             try:
-                # Poll twice as often while a game owns a controller so load
-                # drops and probe rollbacks recover in 1-2s instead of 2-4s.
-                await asyncio.sleep(1 if self._auto_controller is not None else 2)
+                # Poll at 0.5s while a game owns a controller so fast load changes
+                # (drops and probe rollbacks) recover in ~1s instead of 2-4s. FPS is
+                # still deduplicated per gamescope sample, so idle ticks are free.
+                await asyncio.sleep(0.5 if self._auto_controller is not None else 2)
                 self._offer_pdc_refresh()
                 await self._measured_power_tick()
                 await self._auto_tick()

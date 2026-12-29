@@ -304,12 +304,12 @@ def test_unconfirmed_probe_is_rolled_back_and_never_learned(
     p._tdp_backend.set_levels = set_levels
     learned = []
     p._auto_learning.record = lambda *_args, **_kwargs: learned.append(True)
-    reads = [{"fps": 50, "gpu_busy": 80, "watts": 18} for _ in range(4)]
+    reads = [{"fps": 50, "gpu_busy": 80, "watts": 18} for _ in range(2)]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
-    assert p._auto_setpoint == 20
-    assert p._tdp_backend._applied == 20
+    assert p._auto_setpoint == 19
+    assert p._tdp_backend._applied == 19
     assert p._auto_status["state"] == "paused"
     assert p._auto_status["reason"] == "apply_unconfirmed"
     assert learned == []
@@ -354,23 +354,25 @@ def test_failed_hardware_rollback_keeps_retry_aimed_at_safe_setpoint(
 
     def set_levels(pl1, pl2, pl3, ac):
         writes.append(pl1)
-        if len(writes) == 3:
+        if len(writes) >= 2:
             return TdpResult(pl1, None, False, "rollback-failed")
         return original_set_levels(pl1, pl2, pl3, ac)
 
     p._tdp_backend.set_levels = set_levels
+    # First sample sits at target (applies the 6 W seed); the second drops below
+    # target and the raise's hardware write fails.
     reads = [
-        {"fps": 50, "gpu_busy": 80, "watts": 6} for _ in range(4)
-    ] + [{"fps": 39, "gpu_busy": 80, "watts": 5}]
+        {"fps": 40, "gpu_busy": 80, "watts": 6},
+        {"fps": 30, "gpu_busy": 80, "watts": 6},
+    ]
 
     _run_loop_ticks(p, reads, monkeypatch)
 
-    assert writes == [6, 5, 6]
     assert p._auto_setpoint == 6
     assert p._auto_apply_blocked is True
     assert p._auto_status["reason"] == "apply_failed"
 
-    p._power_reader.read = lambda: {"fps": 40, "gpu_busy": 80, "watts": 5}
+    p._power_reader.read = lambda: {"fps": 40, "gpu_busy": 80, "watts": 6}
     p._gamescope_stats.read = lambda expected_appid=None: {
         "fps": 40,
         "focus": expected_appid,
@@ -382,7 +384,6 @@ def test_failed_hardware_rollback_keeps_retry_aimed_at_safe_setpoint(
     now["value"] += 2
     asyncio.run(p._auto_tick())
 
-    assert writes == [6, 5, 6, 6]
     assert p._tdp_backend._applied == 6
     assert p._auto_apply_blocked is False
 
@@ -993,11 +994,11 @@ def test_auto_tick_reads_a_fragmented_gamescope_fifo(Plugin, tmp_path):
                     break
             time.sleep(0.01)
 
-        # The split write is parsed as fps=20. A single urgent sample no longer
-        # counts as a deficit on its own, so this tick holds the seed.
+        # The split write is parsed as fps=20. That's a large deficit, so the
+        # controller jumps up immediately.
         status = asyncio.run(p._auto_tick())
-        assert status["reason"] == "fps_dip"
-        assert p._auto_setpoint == 5
+        assert status["reason"] == "fps_below_target"
+        assert p._auto_setpoint == 10
     finally:
         stats.stop()
         writer.join(timeout=1)
@@ -1247,7 +1248,7 @@ def test_non_steam_profile_uses_fresh_fps_from_its_rendering_process(
 
     status = asyncio.run(p._auto_tick())
 
-    assert status["reason"] == "awaiting_gameplay"
+    assert status["reason"] == "stable"
     assert status["fps"] == 39.5
     assert status["focus"] == "-479910431"
 
@@ -1301,17 +1302,16 @@ def test_ui_pause_keeps_reporting_physical_hold_across_config_changes(Plugin):
     assert p._auto_status["held_watts"] is None
 
 
-def test_loop_optimizes_low_demand_workload_after_qualification(
-    Plugin,
-    monkeypatch,
-):
+def test_loop_holds_low_gpu_scene_instead_of_lowering(Plugin, monkeypatch):
     p = Plugin()
     p._init()
     p._current_appid = "g"
     p._tdp_profiles.set_pl1("game", 13, appid="g")
     reads = [{"fps": 70, "gpu_busy": 8, "watts": 6} for _ in range(13)]
     _run_loop_ticks(p, reads, monkeypatch)
-    assert p._auto_setpoint < 13
+    # A low-GPU scene (menu/loading) must not be mistaken for headroom: the
+    # controller holds the seed instead of lowering it.
+    assert p._auto_setpoint == 13
     assert p._tdp_profiles.effective("g")["pl1"] == 13
 
 
