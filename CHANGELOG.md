@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.112.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.2...panel-de-control-v0.112.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** scale urgent recovery from live power ratio ([392436f](https://github.com/jonmercarpio/panel-de-control/commit/392436fb87af5feb3c075aba32acc0988867af90))
+
 ## [0.112.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.1...panel-de-control-v0.112.2) (2026-12-29)
 
 
