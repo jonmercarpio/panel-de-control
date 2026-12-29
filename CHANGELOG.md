@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.112.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.0...panel-de-control-v0.112.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** unlock session floor on sustained FPS headroom ([b72d500](https://github.com/jonmercarpio/panel-de-control/commit/b72d500e175995b4f84a5f688270ed609ab3b442))
+* **auto-tdp:** use integer FPS hold band ([e084367](https://github.com/jonmercarpio/panel-de-control/commit/e084367eb5a7f825cb9539b2dbf8af76398b97b6))
+
 ## [0.112.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.3...panel-de-control-v0.112.0) (2026-12-29)
 
 
