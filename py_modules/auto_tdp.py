@@ -174,7 +174,7 @@ class AutoTdpController:
         return max(0.5, self.target_fps * 0.015)
 
     def _down_margin_fps(self):
-        return max(3.0, min(5.0, self.target_fps * 0.08))
+        return float(max(3, min(5, round(self.target_fps * 0.08))))
 
     def _floor_unlock_margin_fps(self):
         return max(6.0, min(12.0, self.target_fps * 0.15))
