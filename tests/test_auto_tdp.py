@@ -63,6 +63,18 @@ def test_holds_when_just_above_minimum():
     assert held.reason in ("stable", "probe_stable")
 
 
+def test_does_not_lower_when_one_watt_would_dip_below_min():
+    # Light game at 9 W: FPS ~96, but 1 W moves FPS ~10. Stepping down would drop
+    # below the 90 minimum, so it must hold instead of hunting.
+    control = controller(initial=9, minimum=5, maximum=20, target=90)
+
+    for _ in range(6):
+        control.clock.advance(1)
+        control.step(fps=96, signal_reason="ok", gpu_busy=80)
+
+    assert control.setpoint == 9
+
+
 def test_deficit_raises_proportionally():
     control = controller(initial=20, minimum=5, maximum=75, target=60)
 

@@ -23,6 +23,7 @@ Everything else is a few scalars: a floor, a small hold band, a plateau check, a
 a game gate.
 """
 
+from collections import deque
 from dataclasses import dataclass
 import math
 import time
@@ -139,6 +140,7 @@ class AutoTdpController:
 
         self._floor_w = self._initial_floor()
         self._last_good_w = self.setpoint
+        self._recent_fps = deque(maxlen=5)
         self._low_streak = 0
         self._last_adjust_at = -math.inf
         self._pending_apply_from = None
@@ -263,6 +265,8 @@ class AutoTdpController:
                 previous,
             )
 
+        self._recent_fps.append(self.fps)
+
         # Gameplay gate: only steer while the GPU is actually working, so an easy
         # scene (menu, loading) can't be mistaken for headroom.
         if gpu is None or gpu < self._game_gate_gpu:
@@ -282,28 +286,32 @@ class AutoTdpController:
 
         tol = self._target_tolerance()
         band = self._down_margin_fps()
+        fps_per_watt = self.fps / max(float(self.setpoint), 1.0)
 
-        # At or above the minimum FPS: satisfied. Lower only when clearly above the
-        # minimum (save battery), hold in the small band just above it.
+        # Target FPS is a minimum. Step down only for *sustained* headroom that is
+        # large enough that a single down-step won't carry FPS back under the
+        # minimum — scaled by live FPS-per-watt (at low TDP one watt can move FPS
+        # by 10+, so a fixed band just oscillates). Otherwise hold.
         if self.fps >= self.target_fps - tol:
             self._low_streak = 0
-            if self.fps <= self.target_fps + band:
-                if self._stable_since is None:
-                    self._stable_since = now
-                self._last_good_w = self.setpoint
+            down_margin = max(band, fps_per_watt * self._down_step_w)
+            if min(self._recent_fps) > self.target_fps + down_margin:
                 self._clear_raise()
-                if (
-                    not self._stable_reported
-                    and now - self._stable_since >= self._stable_s
-                ):
-                    self._stable_reported = True
-                    return self._result("holding", "probe_stable", previous)
-                return self._result("holding", "stable", previous)
+                self._stable_since = None
+                if self.setpoint <= self._floor_w:
+                    return self._result("holding", "probe_floor", previous)
+                return self._lower(previous, now)
+            if self._stable_since is None:
+                self._stable_since = now
+            self._last_good_w = self.setpoint
             self._clear_raise()
-            self._stable_since = None
-            if self.setpoint <= self._floor_w:
-                return self._result("holding", "probe_floor", previous)
-            return self._lower(previous, now)
+            if (
+                not self._stable_reported
+                and now - self._stable_since >= self._stable_s
+            ):
+                self._stable_reported = True
+                return self._result("holding", "probe_stable", previous)
+            return self._result("holding", "stable", previous)
 
         # Below target.
         self._stable_reported = False
@@ -385,6 +393,7 @@ class AutoTdpController:
         self._low_streak = 0
         self._stable_since = None
         self._stable_reported = False
+        self._recent_fps.clear()
         self._auto_w = float(self.setpoint)
         if (
             self.target_fps > old_target
@@ -407,6 +416,7 @@ class AutoTdpController:
         self._auto_w = float(kept)
         self._floor_w = self._initial_floor()
         self._last_good_w = kept
+        self._recent_fps.clear()
         self._clear_raise()
         self._low_streak = 0
         self._stable_since = None

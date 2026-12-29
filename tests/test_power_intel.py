@@ -182,12 +182,15 @@ def test_xe_signal_lets_auto_tdp_leave_qualification_and_adjust_down(tmp_path):
         gpu_busy=reader.read_gpu_busy(),
     )
     now = 1.0
-    _write_fdinfo(root, 100, 3, 7, 1_100, 3_000)
-    probe = controller.step(
-        fps=70,
-        signal_reason="ok",
-        gpu_busy=reader.read_gpu_busy(),
-    )
+    probe = None
+    for index in range(5):  # sustain headroom long enough to allow a down-step
+        _write_fdinfo(root, 100, 3, 7, 1_100 + index * 100, 3_000 + index * 100)
+        probe = controller.step(
+            fps=70,
+            signal_reason="ok",
+            gpu_busy=reader.read_gpu_busy(),
+        )
+        now += 1.0
 
     assert waiting.reason == "awaiting_gameplay"
     assert qualifying.reason == "stable"
