@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.113.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.3...panel-de-control-v0.113.0) (2026-12-29)
+
+
+### Features
+
+* **auto-tdp:** track TDP/FPS history for recovery estimates ([dccc62c](https://github.com/jonmercarpio/panel-de-control/commit/dccc62c2f19bb405c78a9fe49449d2cfd9065122))
+
 ## [0.112.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.2...panel-de-control-v0.112.3) (2026-12-29)
 
 
