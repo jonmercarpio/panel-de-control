@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.111.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.5...panel-de-control-v0.111.0) (2026-12-29)
+
+
+### Español
+
+* **auto‑tdp:** usa control proporcional limitado en frecuencia con suavizado y protección de suelo.
+
+### English
+
+* **auto-tdp:** use rate-limited proportional control with smoothing and floor protection.
+
+### Italiano
+
+* **auto-tdp:** usa controllo proporzionale limitato in frequenza con smorzamento e protezione del limite minimo.
+
+### Deutsch
+
+* **auto-tdp:** nutzt ratenbegrenzte Proportionalregelung mit Glättung und Untergrenzenschutz.
+
+### Português (Brasil)
+
+* **auto-tdp:** usa controle proporcional limitado em frequência com suavização e proteção de piso.
+
+### Français
+
+* **auto-tdp:** utilise une régulation proportionnelle à cadence limitée, avec lissage et protection du plancher.
+
 ## [0.110.5](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.4...panel-de-control-v0.110.5) (2026-12-29)
 
 
