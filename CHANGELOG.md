@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.111.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.5...panel-de-control-v0.111.0) (2026-12-29)
+
+
+### Features
+
+* **auto-tdp:** use rate-limited proportional control ([255865c](https://github.com/jonmercarpio/panel-de-control/commit/255865c64140a021a6fb53ab670e428c56405f9c))
+
 ## [0.110.5](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.4...panel-de-control-v0.110.5) (2026-12-29)
 
 
