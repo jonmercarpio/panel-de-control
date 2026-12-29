@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.111.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.1...panel-de-control-v0.111.2) (2026-12-29)
+
+
+### Español
+
+* **auto‑tdp:** revierte en el primer muestreo bajo de FPS y conserva la calificación durante cortes de señal.
+
+### English
+
+* **auto-tdp:** roll back on the first low FPS sample and preserve gameplay qualification across short signal gaps.
+
+### Italiano
+
+* **auto-tdp:** annulla al primo campione con FPS bassi e conserva la qualificazione durante brevi interruzioni del segnale.
+
+### Deutsch
+
+* **auto-tdp:** rollt beim ersten niedrigen FPS-Wert zurück und bewahrt die Spielqualifikation bei kurzen Signalausfällen.
+
+### Português (Brasil)
+
+* **auto-tdp:** reverte na primeira amostra de FPS baixo e preserva a qualificação durante breves cortes de sinal.
+
+### Français
+
+* **auto-tdp:** revient en arrière au premier échantillon de FPS bas et conserve la qualification pendant les courtes coupures de signal.
+
 ## [0.111.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.0...panel-de-control-v0.111.1) (2026-12-29)
 
 
