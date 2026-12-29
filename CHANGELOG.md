@@ -3,9 +3,29 @@
 ## [0.113.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.3...panel-de-control-v0.113.0) (2026-12-29)
 
 
-### Features
+### Español
 
-* **auto-tdp:** track TDP/FPS history for recovery estimates ([dccc62c](https://github.com/jonmercarpio/panel-de-control/commit/dccc62c2f19bb405c78a9fe49449d2cfd9065122))
+* **auto‑tdp:** registra un historial acotado de TDP/FPS y lo usa para estimar la potencia de recuperación.
+
+### English
+
+* **auto-tdp:** track bounded TDP/FPS history and use it to estimate recovery wattage.
+
+### Italiano
+
+* **auto-tdp:** registra una cronologia limitata di TDP/FPS e la usa per stimare la potenza di recupero.
+
+### Deutsch
+
+* **auto-tdp:** führt eine begrenzte TDP/FPS-Historie und nutzt sie zur Schätzung der Erholungsleistung.
+
+### Português (Brasil)
+
+* **auto-tdp:** registra histórico limitado de TDP/FPS e o usa para estimar a potência de recuperação.
+
+### Français
+
+* **auto-tdp:** enregistre un historique borné TDP/FPS et l'utilise pour estimer la puissance de reprise.
 
 ## [0.112.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.2...panel-de-control-v0.112.3) (2026-12-29)
 
