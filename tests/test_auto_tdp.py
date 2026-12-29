@@ -245,6 +245,20 @@ def test_retarget_down_preserves_setpoint_and_clears_probe_floor():
     assert (lowered.setpoint, lowered.reason) == (23, "probe_down")
 
 
+def test_initial_session_floor_is_relative_to_the_learned_start():
+    control = controller(initial=17, minimum=5, maximum=75, target=60)
+    assert control._probe_floor_w == 12
+
+    results = [step(control, fps=90, gpu=95, after=1) for _ in range(6)]
+    assert control.setpoint == 12
+    assert control._probe_floor_w == 12
+    assert results[-1].reason == "probe_floor"
+
+    decayed = step(control, fps=90, gpu=95, after=10)
+    assert control._probe_floor_w == 11
+    assert decayed.setpoint == 11
+
+
 def test_target_is_a_minimum_with_a_hold_band_above_it():
     control = controller(initial=24, minimum=5, maximum=75, target=60)
 
@@ -721,5 +735,5 @@ def test_adopt_setpoint_clamps_and_resets_control_state():
     assert control.setpoint == 5
     assert control._auto_w == 5.0
     assert control._starting_w == 5
-    assert control._probe_floor_w is None
+    assert control._probe_floor_w == 5
     assert control._down_anchor_w is None

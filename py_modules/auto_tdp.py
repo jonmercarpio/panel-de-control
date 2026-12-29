@@ -266,7 +266,7 @@ class AutoTdpController:
         self._down_anchor_samples = 0
         self._floor_unlock_since = None
         self._pending_apply_from = None
-        self._probe_floor_w = None
+        self._probe_floor_w = self._initial_floor(self._starting_w)
         self._deferred_retarget = False
         self._last_fresh_at = None
         self._stale_pending = False
@@ -284,6 +284,11 @@ class AutoTdpController:
 
     def _clamp(self, watts):
         return max(self.min_w, min(int(watts), self.max_w))
+
+    def _initial_floor(self, watts):
+        if watts < self.min_w + 5:
+            return self.min_w
+        return self._clamp(int(math.floor(watts * 0.7 + 0.5)))
 
     def _target_tolerance(self):
         return max(0.5, self.target_fps * 0.02)
@@ -786,6 +791,8 @@ class AutoTdpController:
         self.setpoint = kept
         self._auto_w = float(kept)
         self._starting_w = kept
+        self._probe_floor_w = self._initial_floor(kept)
+        self._floor_unlock_since = None
         self._pending_apply_from = None
         self._down_anchor_w = None
         self._down_anchor_samples = 0
