@@ -304,6 +304,27 @@ def test_tdp_fps_history_estimates_fps_for_each_wattage():
     )
 
 
+def test_urgent_recovery_prefers_stable_target_band_history():
+    control = controller(
+        initial=6,
+        minimum=5,
+        maximum=75,
+        target=60,
+    )
+    control._gameplay_qualified = True
+    control._gameplay_gpu_baseline = 95.0
+    control._tdp_fps_history.record(13, 97.0)
+    control._tdp_fps_history.record_stable(23, 60.5)
+
+    recovered = step(control, fps=42, gpu=98, after=1)
+
+    assert recovered.setpoint == 23
+    assert (recovered.state, recovered.reason) == (
+        "recovering",
+        "fps_below_target",
+    )
+
+
 def test_urgent_recovery_uses_historical_wattage_for_target():
     control = controller(
         initial=15,
@@ -359,9 +380,13 @@ def test_low_fps_recovery_marks_the_failed_setpoint_as_a_floor():
     assert control._probe_floor_w == 24
     assert (stayed.setpoint, stayed.reason) == (24, "probe_floor")
 
-    unlocked = step(control, fps=75, gpu=95, after=1)
-    assert control._probe_floor_w is None
-    assert (unlocked.setpoint, unlocked.reason) == (23, "probe_down")
+    headroom = step(control, fps=75, gpu=95, after=1)
+    assert control._probe_floor_w == 24
+    assert headroom.setpoint == 24
+
+    decayed = step(control, fps=75, gpu=95, after=10)
+    assert control._probe_floor_w == 23
+    assert (decayed.setpoint, decayed.reason) == (23, "probe_down")
 
 
 def test_failed_down_step_rolls_back_one_watt_and_locks_the_floor():

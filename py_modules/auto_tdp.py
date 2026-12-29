@@ -79,6 +79,7 @@ class TdpFpsHistory:
         self._samples = deque(maxlen=max_samples)
         self._per_watt = max(1, int(per_watt))
         self._buckets = {}
+        self._stable_samples = deque(maxlen=64)
 
     def record(self, watts, fps):
         if watts is None or fps is None:
@@ -96,6 +97,34 @@ class TdpFpsHistory:
         )
         bucket.append(fps_value)
         self._samples.append((watt_value, fps_value))
+
+    def record_stable(self, watts, fps):
+        if watts is None or fps is None:
+            return
+        try:
+            watt_value = int(watts)
+            fps_value = float(fps)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(fps_value) or fps_value <= 0:
+            return
+        self._stable_samples.append((watt_value, fps_value))
+
+    def watts_for_stable_target(
+        self,
+        target_fps,
+        band_fps,
+        min_w,
+        max_w,
+    ):
+        low = target_fps - 0.5
+        high = target_fps + band_fps
+        for watts, fps in reversed(self._stable_samples):
+            if watts < min_w or watts > max_w:
+                continue
+            if low <= fps <= high:
+                return watts
+        return None
 
     def _bucket_fps(self, watts):
         bucket = self._buckets.get(int(watts))
@@ -175,11 +204,12 @@ class AutoTdpController:
         control_gain=0.9,
         damper_factor=-0.1,
         max_step_up_w=4,
-        max_urgent_up_w=12,
+        max_urgent_up_w=24,
         max_step_down_w=1,
         min_adjust_interval_s=1.0,
         probe_confirm_samples=3,
         plateau_settle_s=4.0,
+        floor_unlock_s=10.0,
     ):
         self.min_w = int(min_w)
         self.max_w = max(self.min_w, int(max_w))
@@ -206,6 +236,7 @@ class AutoTdpController:
         self._min_adjust_interval_s = max(0.0, float(min_adjust_interval_s))
         self._probe_confirm_samples = max(1, int(probe_confirm_samples))
         self._plateau_settle_s = max(0.0, float(plateau_settle_s))
+        self._floor_unlock_s = max(0.0, float(floor_unlock_s))
 
         self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
@@ -233,6 +264,7 @@ class AutoTdpController:
 
         self._down_anchor_w = None
         self._down_anchor_samples = 0
+        self._floor_unlock_since = None
         self._pending_apply_from = None
         self._probe_floor_w = None
         self._deferred_retarget = False
@@ -415,6 +447,11 @@ class AutoTdpController:
                 and now - self._stable_since >= self._stable_s
             ):
                 self._stable_reported = True
+                if self.fps <= self.target_fps + self._down_margin_fps():
+                    self._tdp_fps_history.record_stable(
+                        previous,
+                        self.fps,
+                    )
                 return self._result("holding", "probe_stable", previous)
         else:
             self._stable_since = None
@@ -516,6 +553,7 @@ class AutoTdpController:
             self._probe_floor_w or 0,
             self._clamp(previous + 1),
         )
+        self._floor_unlock_since = None
         if self._rise_stalls == 0:
             self._rise_anchor_w = previous
             self._rise_anchor_fps = self.fps
@@ -538,13 +576,20 @@ class AutoTdpController:
             int(math.ceil(deficit * ratio * self._control_gain)),
         )
         target = estimate
-        reference_ratio = previous / max(float(self.fps), 5.0)
-        history_target = self._tdp_fps_history.watts_for_target(
+        history_target = self._tdp_fps_history.watts_for_stable_target(
             self.target_fps,
+            self._down_margin_fps(),
             self.min_w,
             self.max_w,
-            reference_ratio=reference_ratio,
         )
+        if history_target is None:
+            reference_ratio = previous / max(float(self.fps), 5.0)
+            history_target = self._tdp_fps_history.watts_for_target(
+                self.target_fps,
+                self.min_w,
+                self.max_w,
+                reference_ratio=reference_ratio,
+            )
         if history_target is not None and history_target > previous:
             target = max(target, history_target)
         target = min(target, previous + self._max_urgent_up_w)
@@ -563,6 +608,7 @@ class AutoTdpController:
             self._probe_floor_w or 0,
             self._clamp(previous + 1),
         )
+        self._floor_unlock_since = None
         if not self._low_flags or not self._low_flags[-1]:
             self._low_flags.append(True)
         if self._low_since is None:
@@ -759,6 +805,7 @@ class AutoTdpController:
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
         self._clear_plateau()
         self._probe_floor_w = None
+        self._floor_unlock_since = None
         self._down_anchor_w = None
         self._down_anchor_samples = 0
         self._low_flags.clear()
@@ -942,12 +989,22 @@ class AutoTdpController:
             self._active_since = now
         if now - self._active_since < self._warmup_s:
             return self._result("warming", "warming", previous)
-        if (
-            self._probe_floor_w is not None
-            and self.fps
-            >= self.target_fps + self._floor_unlock_margin_fps()
-        ):
-            self._probe_floor_w = None
+        if self._probe_floor_w is not None:
+            unlock_fps = self.target_fps + max(
+                8.0,
+                min(12.0, self.target_fps * 0.20),
+            )
+            if self.fps >= unlock_fps:
+                if self._floor_unlock_since is None:
+                    self._floor_unlock_since = now
+                elif now - self._floor_unlock_since >= self._floor_unlock_s:
+                    self._probe_floor_w = max(
+                        self.min_w,
+                        self._probe_floor_w - 1,
+                    )
+                    self._floor_unlock_since = now
+            else:
+                self._floor_unlock_since = None
         return self._run_control(
             previous,
             now,
