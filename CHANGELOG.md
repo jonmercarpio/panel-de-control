@@ -3,9 +3,29 @@
 ## [0.112.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.3...panel-de-control-v0.112.0) (2026-12-29)
 
 
-### Features
+### Español
 
-* **auto-tdp:** treat target FPS as a floor with hold band ([bc17d41](https://github.com/jonmercarpio/panel-de-control/commit/bc17d415555b03c4fcbe4cd51c989bdc0177e5c9))
+* **auto‑tdp:** trata el objetivo de FPS como mínimo, mantiene una banda de tolerancia y marca como piso cualquier punto de consigna que provoque caídas.
+
+### English
+
+* **auto-tdp:** treat target FPS as a minimum with a hold band and promote failed setpoints to the session floor.
+
+### Italiano
+
+* **auto-tdp:** tratta gli FPS obiettivo come minimo, mantiene una banda di tolleranza e promuove a limite minimo i setpoint falliti.
+
+### Deutsch
+
+* **auto-tdp:** behandelt die Ziel-FPS als Minimum mit Halteband und hebt fehlgeschlagene Sollwerte auf die Untergrenze der Sitzung.
+
+### Português (Brasil)
+
+* **auto-tdp:** trata o FPS alvo como mínimo com faixa de tolerância e promove setpoints que falharam para o piso da sessão.
+
+### Français
+
+* **auto-tdp:** traite les FPS cibles comme un minimum avec une bande de maintien et élève les points de consigne échoués au plancher de session.
 
 ## [0.111.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.2...panel-de-control-v0.111.3) (2026-12-29)
 
