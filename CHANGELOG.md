@@ -3,9 +3,29 @@
 ## [0.113.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.113.0...panel-de-control-v0.113.1) (2026-12-29)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** remove last-stable recovery hint ([b39bc8a](https://github.com/jonmercarpio/panel-de-control/commit/b39bc8a749ae7ca0a43ab67e9c6973af00faf953))
+* **auto‑tdp:** elimina la pista de último punto estable y usa el historial de TDP/FPS filtrado por ratio para la recuperación urgente.
+
+### English
+
+* **auto-tdp:** remove the last-stable hint and use ratio-filtered TDP/FPS history for urgent recovery.
+
+### Italiano
+
+* **auto-tdp:** rimuove il riferimento all'ultimo setpoint stabile e usa la cronologia TDP/FPS filtrata per rapporto nel recupero urgente.
+
+### Deutsch
+
+* **auto-tdp:** entfernt den letzten stabilen Sollwert-Hinweis und nutzt die ratio-gefilterte TDP/FPS-Historie für die dringende Erholung.
+
+### Português (Brasil)
+
+* **auto-tdp:** remove a dica do último setpoint estável e usa o histórico TDP/FPS filtrado por ratio para recuperação urgente.
+
+### Français
+
+* **auto-tdp:** supprime l'indice de dernière consigne stable et utilise l'historique TDP/FPS filtré par ratio pour la reprise urgente.
 
 ## [0.113.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.3...panel-de-control-v0.113.0) (2026-12-29)
 
