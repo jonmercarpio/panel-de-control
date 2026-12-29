@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.111.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.1...panel-de-control-v0.111.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **auto-tdp:** roll back on first low FPS sample ([d5bc61e](https://github.com/jonmercarpio/panel-de-control/commit/d5bc61e1e1410728b442a1602825583dedfa6b7b))
+
 ## [0.111.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.0...panel-de-control-v0.111.1) (2026-12-29)
 
 
