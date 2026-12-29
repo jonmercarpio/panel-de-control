@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.111.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.2...panel-de-control-v0.111.3) (2026-12-29)
+
+
+### Español
+
+* **auto‑tdp:** elimina el aumento de potencia por señal obsoleta y deja que el controlador recupere tras una muestra fresca.
+
+### English
+
+* **auto-tdp:** remove the stale-signal power bump and let the controller recover from a fresh sample.
+
+### Italiano
+
+* **auto-tdp:** rimuove l'aumento di potenza su segnale obsoleto e lascia che il controller recuperi da un campione fresco.
+
+### Deutsch
+
+* **auto-tdp:** entfernt die Leistungserhöhung bei veraltetem Signal und lässt die Regelung ab einem frischen Messwert reagieren.
+
+### Português (Brasil)
+
+* **auto-tdp:** remove o aumento de potência por sinal obsoleto e deixa o controlador recuperar a partir de uma amostra recente.
+
+### Français
+
+* **auto-tdp:** supprime l'augmentation de puissance sur signal obsolète et laisse le contrôleur réagir à un échantillon frais.
+
 ## [0.111.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.1...panel-de-control-v0.111.2) (2026-12-29)
 
 
