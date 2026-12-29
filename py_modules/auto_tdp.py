@@ -72,6 +72,8 @@ class AutoTdpDecision:
 
 
 class AutoTdpController:
+    """Rate-limited proportional Auto-TDP controller with a derivative damper."""
+
     def __init__(
         self,
         initial_w,
@@ -82,39 +84,31 @@ class AutoTdpController:
         clock=time.monotonic,
         warmup_s=4.0,
         stable_s=8.0,
-        settle_s=6.0,
-        cooldown_s=12.0,
-        probe_cooldown_s=None,
         qualification_s=8.0,
         qualification_gpu=35.0,
         low_load_qualification_s=12.0,
         load_shift_ratio=0.55,
-        failed_probe_retry_s=120.0,
         stale_recovery_s=11.0,
         stale_recovery_gpu=90.0,
         recovery_interval_s=2.0,
-        rise_interval_s=6.0,
-        rise_max_step_w=8,
-        rise_watts_per_fps=0.25,
         stale_progress_s=11.0,
+        control_gain=0.9,
+        damper_factor=-0.1,
+        max_step_up_w=4,
+        max_step_down_w=1,
+        min_adjust_interval_s=2.0,
+        probe_confirm_samples=3,
+        plateau_settle_s=4.0,
     ):
         self.min_w = int(min_w)
         self.max_w = max(self.min_w, int(max_w))
         self.target_fps = max(1, int(target_fps))
         self.setpoint = self._clamp(initial_w)
+        self._auto_w = float(self.setpoint)
         self._starting_w = self.setpoint
         self._clock = clock
         self._warmup_s = max(0.0, float(warmup_s))
         self._stable_s = max(0.0, float(stable_s))
-        self._settle_s = max(0.0, float(settle_s))
-        self._cooldown_s = max(0.0, float(cooldown_s))
-        # Recovery rollbacks keep the full cooldown; a clean probe only needs a
-        # short guard, so the next one-watt step can come sooner.
-        self._probe_cooldown_s = (
-            self._cooldown_s
-            if probe_cooldown_s is None
-            else max(0.0, float(probe_cooldown_s))
-        )
         self._qualification_s = max(0.0, float(qualification_s))
         self._qualification_gpu = max(0.0, float(qualification_gpu))
         self._low_load_qualification_s = max(
@@ -122,22 +116,38 @@ class AutoTdpController:
             float(low_load_qualification_s),
         )
         self._load_shift_ratio = max(0.0, min(float(load_shift_ratio), 1.0))
-        self._failed_probe_retry_s = max(0.0, float(failed_probe_retry_s))
         self._stale_recovery_s = max(0.0, float(stale_recovery_s))
         self._stale_recovery_gpu = max(0.0, float(stale_recovery_gpu))
         self._recovery_interval_s = max(0.0, float(recovery_interval_s))
-        self._rise_interval_s = max(0.0, float(rise_interval_s))
-        self._rise_max_step_w = max(1, int(rise_max_step_w))
-        self._rise_watts_per_fps = max(0.01, float(rise_watts_per_fps))
-        # A deficit this large is real under-powering, not a transient hitch: react on
-        # the first sample. Anything smaller must persist across the last three samples.
+        self._stale_progress_s = max(0.0, float(stale_progress_s))
+        self._control_gain = max(0.01, float(control_gain))
+        self._damper_factor = float(damper_factor)
+        self._max_step_up_w = max(1, int(max_step_up_w))
+        self._max_step_down_w = max(1, int(max_step_down_w))
+        self._min_adjust_interval_s = max(0.0, float(min_adjust_interval_s))
+        self._probe_confirm_samples = max(1, int(probe_confirm_samples))
+        self._plateau_settle_s = max(0.0, float(plateau_settle_s))
+
         self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
+        self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
+        self._plateau_stall_limit = 3
+
+        self._fps_history = deque(maxlen=6)
+        self._recent_fps = deque(maxlen=5)
+        self._setpoint_met_counter = 0
+        self._small_dip_counter = 0
+        self._prev_fps = None
+        self._last_control_at = None
+        self._last_adjust_at = -math.inf
+        self._last_recovery_at = None
+        self._last_low_fps_at = None
+
         self._low_flags = deque(maxlen=3)
         self._low_since = None
-        self._last_rise_at = -math.inf
-        self._stale_progress_s = max(0.0, float(stale_progress_s))
         self._active_since = None
         self._stable_since = None
+        self._stable_reported = False
+
         self._qualification_since = None
         self._qualification_samples = deque(maxlen=32)
         self._low_load_since = None
@@ -145,37 +155,23 @@ class AutoTdpController:
         self._gameplay_qualified = False
         self._low_load_qualified = False
         self._gameplay_gpu_baseline = None
-        self._settle_since = None
-        self._settle_samples = 0
-        self._cooldown_until = 0.0
-        self._probe_retry_at = 0.0
-        self._probe_failures = 0
+
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        self._pending_apply_from = None
         self._probe_floor_w = None
-        self._rise_base = self.setpoint
-        self._rise_budget_w = max(6, self._rise_max_step_w)
-        # A target above the game's real FPS ceiling (frame cap, display, engine)
-        # looks like an endless deficit. Remember whether extra watts actually moved
-        # FPS; after repeated no-gain rises, fall back to the lowest setpoint that
-        # held the FPS instead of climbing to the device maximum.
-        self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
-        self._plateau_stall_limit = 3
-        self._plateau_settle_s = 4.0
+        self._deferred_retarget = False
+        self._last_fresh_at = None
+        self._stale_pending = False
+
         self._plateau_active = False
         self._plateau_fps = None
         self._rise_anchor_w = None
         self._rise_anchor_fps = None
         self._rise_check = None
         self._rise_stalls = 0
-        self._probe_from = None
-        self._probe_baseline_fps = None
-        self._pending_apply_from = None
-        self._last_low_fps_at = None
-        self._last_recovery_at = None
-        self._last_fresh_at = None
-        self._stale_pending = False
-        self._fps_window = deque(maxlen=32)
-        self._recent_fps = deque(maxlen=5)
-        self._deferred_retarget = False
+
         self.state = "warming"
         self.reason = "starting"
         self.fps = None
@@ -183,172 +179,11 @@ class AutoTdpController:
     def _clamp(self, watts):
         return max(self.min_w, min(int(watts), self.max_w))
 
-    def adopt_setpoint(self, watts):
-        """Keep a current setpoint across a config edit without restarting the ramp."""
-        kept = self._clamp(watts)
-        self.setpoint = kept
-        self._starting_w = kept
-        self._rise_base = kept
-        self._pending_apply_from = None
-        self._clear_probe()
-        self._clear_plateau()
-        return kept
+    def _target_tolerance(self):
+        return max(0.5, self.target_fps * 0.02)
 
-    def retarget(self, target_fps, immediate=True):
-        """Apply a new FPS target in place, preserving the live session."""
-        previous = self.setpoint
-        old_target = self.target_fps
-        self._deferred_retarget = False
-        self.target_fps = max(1, int(target_fps))
-        self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
-        self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
-        self._clear_plateau()
-        self._probe_floor_w = None
-        self._probe_failures = 0
-        self._rise_stalls = 0
-        self._low_flags.clear()
-        self._low_since = None
-        self._last_rise_at = -math.inf
-        self._rise_base = self.setpoint
-        self._cooldown_until = 0.0
-        self._probe_retry_at = 0.0
-        self._reset_stability()
-        self._reset_qualification_candidates()
-        self._reset_probe_settlement()
-        self._clear_probe()
-        self._pending_apply_from = None
-        self._clear_recovery_evidence()
-        self.setpoint = self._clamp(self.setpoint)
-        if (
-            self.target_fps > old_target
-            and self.fps is not None
-            and self.target_fps - self.fps > 2.0
-        ):
-            if not immediate:
-                self._deferred_retarget = True
-                return self._result("holding", "retarget", previous)
-            now = self._clock()
-            step = self._rise_step(self.target_fps - self.fps)
-            self._rise_anchor_w = self.setpoint
-            self._rise_anchor_fps = self.fps
-            self._rise_check = (now, self.fps)
-            return self._recover(self.setpoint, now, step=step)
-        return self._result("holding", "retarget", previous)
-
-    def _result(self, state, reason, previous):
-        self.state = state
-        self.reason = reason
-        return AutoTdpDecision(
-            setpoint=self.setpoint,
-            state=state,
-            reason=reason,
-            changed=self.setpoint != previous,
-            fps=self.fps,
-            target_fps=self.target_fps,
-        )
-
-    def _reset_qualification_candidates(self):
-        self._qualification_since = None
-        self._qualification_samples.clear()
-        self._low_load_since = None
-        self._low_load_samples.clear()
-
-    def _reset_stability(self):
-        self._fps_window.clear()
-        self._stable_since = None
-
-    def _reset_probe_settlement(self):
-        self._settle_since = None
-        self._settle_samples = 0
-
-    def _clear_probe(self):
-        self._probe_from = None
-        self._probe_baseline_fps = None
-
-    def _clear_recovery_evidence(self):
-        self._last_low_fps_at = None
-        self._last_recovery_at = None
-
-    def _clear_plateau(self):
-        self._plateau_active = False
-        self._plateau_fps = None
-        self._rise_anchor_w = None
-        self._rise_anchor_fps = None
-        self._rise_check = None
-        self._rise_stalls = 0
-
-    def _plateau_drop_tolerance(self):
-        return max(1.0, self.target_fps * 0.02)
-
-    def _evaluate_rise(self, previous, now):
-        if self._rise_check is None:
-            return None
-        started_at, base_fps = self._rise_check
-        if now - started_at < self._plateau_settle_s:
-            return None
-        self._rise_check = None
-        current_fps = self.fps if self.fps is not None else base_fps
-        if current_fps - base_fps >= self._plateau_gain_fps:
-            self._rise_stalls = 0
-            self._rise_anchor_w = None
-            self._rise_anchor_fps = None
-            return None
-        self._rise_stalls += 1
-        if self._rise_stalls < self._plateau_stall_limit:
-            return None
-        floor = self._rise_anchor_w if self._rise_anchor_w is not None else previous
-        fps_floor = self._rise_anchor_fps if self._rise_anchor_fps is not None else current_fps
-        self._plateau_active = True
-        self._plateau_fps = fps_floor
-        self._rise_stalls = 0
-        self._rise_anchor_w = None
-        self._rise_anchor_fps = None
-        self._low_flags.clear()
-        self._low_since = None
-        if floor != previous:
-            self.setpoint = self._clamp(floor)
-            self._pending_apply_from = previous
-        return self._result("holding", "fps_plateau", previous)
-
-    def _pause(self, reason, previous):
-        self._reset_stability()
-        self._low_flags.clear()
-        self._low_since = None
-        if self._probe_from is not None:
-            self.setpoint = self._clamp(self._probe_from)
-            self._probe_retry_at = max(
-                self._probe_retry_at,
-                self._clock() + self._failed_probe_retry_s,
-            )
-        self._clear_probe()
-        self._pending_apply_from = None
-        self._active_since = None
-        self._reset_qualification_candidates()
-        self._gameplay_qualified = False
-        self._low_load_qualified = False
-        self._gameplay_gpu_baseline = None
-        self._reset_probe_settlement()
-        self._cooldown_until = 0.0
-        self._clear_recovery_evidence()
-        self._last_fresh_at = None
-        self._stale_pending = False
-        return self._result("paused", reason, previous)
-
-    def _hold(self, reason, previous):
-        self._reset_stability()
-        self._low_flags.clear()
-        self._low_since = None
-        self._reset_qualification_candidates()
-        self._reset_probe_settlement()
-        if self._probe_from is not None:
-            self._cooldown_until = 0.0
-        if self._pending_apply_from is not None:
-            self.setpoint = self._clamp(self._pending_apply_from)
-            self._pending_apply_from = None
-            if self._probe_from == self.setpoint:
-                self._clear_probe()
-        self._clear_recovery_evidence()
-        return self._result("paused", reason, previous)
+    def _probe_regression_tolerance(self):
+        return max(0.5, self.target_fps * 0.015)
 
     def _smoothed_fps(self):
         if self._recent_fps:
@@ -356,45 +191,35 @@ class AutoTdpController:
             return ordered[len(ordered) // 2]
         return self.fps
 
-    def _rise_step(self, deficit):
-        """Size a rise by the smoothed watts-per-FPS ratio instead of a fixed jump."""
-        if deficit < self._urgent_deficit_fps:
-            return 1
-        fps = self._smoothed_fps()
-        if fps is not None and fps > 0 and self.setpoint > 0:
-            watts_per_fps = self.setpoint / fps
-        else:
-            watts_per_fps = self._rise_watts_per_fps
-        wanted = math.ceil(deficit * watts_per_fps)
-        return max(2, min(self._rise_max_step_w, wanted))
+    def _reset_dipper(self):
+        self._fps_history.clear()
+        self._setpoint_met_counter = 0
+        self._small_dip_counter = 0
 
-    def _recover(self, previous, now, reason="fps_below_target", step=2):
-        self._reset_stability()
-        self._reset_qualification_candidates()
-        self._reset_probe_settlement()
-        self._cooldown_until = now + self._cooldown_s
-        self._last_recovery_at = now
-        if self._probe_from is not None:
-            self.setpoint = self._clamp(self._probe_from)
-            self._probe_floor_w = max(
-                self._probe_floor_w or self.setpoint,
-                self.setpoint,
-            )
-            self._clear_probe()
-            self._probe_failures += 1
-            # At the knee every probe costs a visible dip, so a repeated
-            # failure doubles the wait instead of retrying every two minutes.
-            self._probe_retry_at = now + min(
-                self._failed_probe_retry_s * (2 ** (self._probe_failures - 1)),
-                900.0,
-            )
-            self._pending_apply_from = None
-            return self._result("recovering", "probe_regressed", previous)
-        self.setpoint = self._clamp(self.setpoint + int(step))
-        if self.setpoint == previous:
-            return self._result("recovering", "at_maximum", previous)
-        self._pending_apply_from = previous
-        return self._result("recovering", reason, previous)
+    def _reset_control_tracking(self):
+        self._prev_fps = None
+        self._last_control_at = None
+
+    def _reset_qualification_candidates(self):
+        self._qualification_since = None
+        self._qualification_samples.clear()
+        self._low_load_since = None
+        self._low_load_samples.clear()
+
+    def _clear_plateau(self):
+        self._plateau_active = False
+        self._plateau_fps = None
+        self._clear_rise_tracking()
+
+    def _clear_rise_tracking(self):
+        self._rise_anchor_w = None
+        self._rise_anchor_fps = None
+        self._rise_check = None
+        self._rise_stalls = 0
+
+    def _clear_recovery_evidence(self):
+        self._last_low_fps_at = None
+        self._last_recovery_at = None
 
     def _has_recent_low_fps_evidence(self, signal_reason, gpu_busy, now):
         return bool(
@@ -471,25 +296,12 @@ class AutoTdpController:
             and self._low_load_qualified
             and gpu_busy is not None
             and self._gameplay_gpu_baseline is not None
-            and gpu_busy >= max(
+            and gpu_busy
+            >= max(
                 self._qualification_gpu,
                 self._gameplay_gpu_baseline / max(self._load_shift_ratio, 0.1),
             )
         )
-
-    def _restore_starting_tdp(self, previous, now):
-        self._reset_stability()
-        self._reset_probe_settlement()
-        self._cooldown_until = now + self._cooldown_s
-        self._clear_probe()
-        self._gameplay_qualified = False
-        self._low_load_qualified = False
-        self._gameplay_gpu_baseline = None
-        self._clear_plateau()
-        self.setpoint = self._clamp(max(self.setpoint, self._starting_w))
-        self._rise_base = self.setpoint
-        self._pending_apply_from = previous if self.setpoint != previous else None
-        return self._result("recovering", "load_increase", previous)
 
     def _update_gameplay_baseline(self, gpu_busy):
         if gpu_busy is None or self._gameplay_gpu_baseline is None:
@@ -497,6 +309,420 @@ class AutoTdpController:
         self._gameplay_gpu_baseline = (
             self._gameplay_gpu_baseline * 0.9 + gpu_busy * 0.1
         )
+
+    def _advance_fps_tracking(self, now):
+        if self._prev_fps is None or self._last_control_at is None:
+            delta = 0.0
+            dt = 1.0
+        else:
+            delta = self.fps - self._prev_fps
+            raw_dt = now - self._last_control_at
+            dt = max(0.25, min(raw_dt if raw_dt > 0 else 1.0, 5.0))
+        self._prev_fps = self.fps
+        self._last_control_at = now
+        return delta, dt
+
+    def _average_history(self, count):
+        if not self._fps_history:
+            return 0.0
+        recent = list(self._fps_history)[-count:]
+        return sum(recent) / len(recent)
+
+    def _dipper(self):
+        """Gently nudge power down when FPS sits steadily at the target."""
+        fps = self.fps
+        target = self.target_fps
+        self._fps_history.append(fps)
+        band = max(1.0, target * 0.015)
+        if target - band <= fps <= target + band:
+            self._setpoint_met_counter += 1
+            avg3 = self._average_history(3)
+            if (
+                3 <= self._setpoint_met_counter < 6
+                and target - 0.5 <= avg3 <= target + 0.1
+            ):
+                self._small_dip_counter += 1
+                return target + 0.5 - fps
+            avg_all = self._average_history(self._fps_history.maxlen)
+            if (
+                self._small_dip_counter >= 3
+                and target - 0.5 <= avg_all <= target + 0.1
+            ):
+                self._setpoint_met_counter = 6
+                return target + 1.5 - fps
+        else:
+            self._setpoint_met_counter = 0
+            self._small_dip_counter = 0
+        return 0.0
+
+    def _calculate_error(self, dipper):
+        error = self.target_fps - self.fps - dipper
+        lower = -100.0 if self.fps >= self.target_fps * 2.5 else -5.0
+        return max(lower, min(15.0, error))
+
+    def _control_proposal(self, dipper, delta_fps, dt):
+        error = self._calculate_error(dipper)
+        ratio_fps = self._smoothed_fps() or self.fps
+        ratio_fps = max(5.0, min(float(ratio_fps), 500.0))
+        current_fps = max(5.0, min(float(self.fps), 500.0))
+        adjustment = (
+            error * self._auto_w / ratio_fps * self._control_gain
+        )
+        damper = 0.0
+        if delta_fps:
+            damper = (
+                self._auto_w
+                / current_fps
+                * self._damper_factor
+                * (delta_fps / dt)
+            )
+        return self._auto_w + adjustment + damper
+
+    def _holding_decision(self, previous, now, floor_blocked=False):
+        healthy = self.fps >= self.target_fps - self._target_tolerance()
+        if healthy:
+            if self._stable_since is None:
+                self._stable_since = now
+            if (
+                not self._stable_reported
+                and now - self._stable_since >= self._stable_s
+            ):
+                self._stable_reported = True
+                return self._result("holding", "probe_stable", previous)
+        else:
+            self._stable_since = None
+            self._stable_reported = False
+
+        if floor_blocked:
+            return self._result("holding", "probe_floor", previous)
+        if now - self._last_adjust_at < self._min_adjust_interval_s:
+            return self._result("holding", "cooldown", previous)
+        if (
+            self._probe_floor_w is not None
+            and self.setpoint <= self._probe_floor_w
+        ):
+            return self._result("holding", "probe_floor", previous)
+        return self._result("holding", "stable", previous)
+
+    def _run_control(
+        self,
+        previous,
+        now,
+        *,
+        dipper,
+        delta_fps,
+        dt,
+        minimum_up=False,
+    ):
+        proposed = self._control_proposal(dipper, delta_fps, dt)
+        floor = self._probe_floor_w
+        floor_blocked = False
+        lower_bound = float(self.min_w)
+        if floor is not None and floor > self.min_w:
+            lower_bound = float(floor)
+        if proposed < lower_bound:
+            if floor is not None and floor > self.min_w:
+                floor_blocked = True
+            proposed = lower_bound
+        proposed = max(
+            float(self.min_w),
+            min(float(self.max_w), proposed),
+        )
+        desired = int(math.floor(proposed + 0.5))
+        desired = self._clamp(desired)
+        if floor is not None and desired < floor:
+            desired = self._clamp(floor)
+            proposed = max(proposed, float(floor))
+        if minimum_up and desired <= previous and previous < self.max_w:
+            desired = min(self.max_w, previous + 1)
+            proposed = max(proposed, float(desired))
+
+        if desired == previous:
+            self._auto_w = proposed
+            return self._holding_decision(previous, now, floor_blocked)
+
+        if now - self._last_adjust_at < self._min_adjust_interval_s:
+            # Drop the accumulated fraction while rate limited so a later
+            # sample cannot make a stale oversized jump.
+            self._auto_w = float(previous)
+            return self._result("holding", "cooldown", previous)
+
+        step = desired - previous
+        if step < 0:
+            step = -min(-step, self._max_step_down_w)
+        else:
+            step = min(step, self._max_step_up_w)
+        new_setpoint = self._clamp(previous + step)
+        if floor is not None and new_setpoint < floor:
+            new_setpoint = self._clamp(floor)
+        if new_setpoint == previous:
+            self._auto_w = float(previous)
+            if floor_blocked or (floor is not None and previous <= floor):
+                return self._result("holding", "probe_floor", previous)
+            return self._result("holding", "stable", previous)
+
+        self.setpoint = new_setpoint
+        self._auto_w = float(new_setpoint)
+        self._pending_apply_from = previous
+        self._last_adjust_at = now
+        self._stable_since = None
+        self._stable_reported = False
+        if new_setpoint < previous:
+            self._down_anchor_w = previous
+            self._down_anchor_samples = 0
+            self._down_anchor_low_samples = 0
+            self._clear_plateau()
+            self._clear_recovery_evidence()
+            return self._result("optimizing", "probe_down", previous)
+
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        if self._rise_stalls == 0:
+            self._rise_anchor_w = previous
+            self._rise_anchor_fps = self.fps
+        if self._rise_check is None:
+            self._rise_check = (now, self.fps)
+        self._last_recovery_at = now
+        return self._result("recovering", "fps_below_target", previous)
+
+    def _evaluate_rise(self, previous, now):
+        if self._rise_check is None:
+            return None
+        started_at, base_fps = self._rise_check
+        if now - started_at < self._plateau_settle_s:
+            return None
+        self._rise_check = None
+        current_fps = self.fps if self.fps is not None else base_fps
+        if current_fps - base_fps >= self._plateau_gain_fps:
+            self._rise_stalls = 0
+            self._rise_anchor_w = None
+            self._rise_anchor_fps = None
+            return None
+        self._rise_stalls += 1
+        if self._rise_stalls < self._plateau_stall_limit:
+            return None
+        floor = (
+            self._rise_anchor_w
+            if self._rise_anchor_w is not None
+            else previous
+        )
+        fps_floor = (
+            self._rise_anchor_fps
+            if self._rise_anchor_fps is not None
+            else current_fps
+        )
+        self._plateau_active = True
+        self._plateau_fps = fps_floor
+        self._rise_stalls = 0
+        self._rise_anchor_w = None
+        self._rise_anchor_fps = None
+        self._rise_check = None
+        self._low_flags.clear()
+        self._low_since = None
+        if floor != previous:
+            self.setpoint = self._clamp(floor)
+            self._auto_w = float(self.setpoint)
+            self._pending_apply_from = previous
+        self._stable_since = None
+        self._stable_reported = False
+        return self._result("holding", "fps_plateau", previous)
+
+    def _result(self, state, reason, previous):
+        self.state = state
+        self.reason = reason
+        return AutoTdpDecision(
+            setpoint=self.setpoint,
+            state=state,
+            reason=reason,
+            changed=self.setpoint != previous,
+            fps=self.fps,
+            target_fps=self.target_fps,
+        )
+
+    def _pause(self, reason, previous):
+        anchor = self._down_anchor_w
+        if anchor is not None:
+            self._probe_floor_w = max(
+                self._probe_floor_w or anchor,
+                anchor,
+            )
+            self.setpoint = self._clamp(anchor)
+            self._down_anchor_w = None
+            self._down_anchor_samples = 0
+            self._down_anchor_low_samples = 0
+        self._auto_w = float(self.setpoint)
+        self._pending_apply_from = None
+        self._reset_dipper()
+        self._reset_control_tracking()
+        self._low_flags.clear()
+        self._low_since = None
+        self._stable_since = None
+        self._stable_reported = False
+        self._active_since = None
+        self._gameplay_qualified = False
+        self._low_load_qualified = False
+        self._gameplay_gpu_baseline = None
+        self._reset_qualification_candidates()
+        self._clear_plateau()
+        self._clear_recovery_evidence()
+        self._last_fresh_at = None
+        self._stale_pending = False
+        self._last_adjust_at = -math.inf
+        return self._result("paused", reason, previous)
+
+    def _hold(self, reason, previous):
+        self._auto_w = float(self.setpoint)
+        self._reset_dipper()
+        self._reset_control_tracking()
+        self._low_flags.clear()
+        self._low_since = None
+        self._stable_since = None
+        self._stable_reported = False
+        self._reset_qualification_candidates()
+        self._clear_recovery_evidence()
+        return self._result("paused", reason, previous)
+
+    def _restore_starting_tdp(self, previous, now):
+        self._auto_w = float(self.setpoint)
+        self.setpoint = self._clamp(max(self.setpoint, self._starting_w))
+        self._auto_w = float(self.setpoint)
+        self._pending_apply_from = previous if self.setpoint != previous else None
+        self._last_adjust_at = now
+        self._reset_dipper()
+        self._reset_control_tracking()
+        self._stable_since = None
+        self._stable_reported = False
+        self._low_flags.clear()
+        self._low_since = None
+        self._clear_plateau()
+        self._gameplay_qualified = False
+        self._low_load_qualified = False
+        self._gameplay_gpu_baseline = None
+        self._reset_qualification_candidates()
+        return self._result("recovering", "load_increase", previous)
+
+    def _rollback_down_probe(self, previous, now):
+        anchor = self._down_anchor_w
+        if anchor is None:
+            return self._result("holding", "stable", previous)
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        self._probe_floor_w = max(self._probe_floor_w or anchor, anchor)
+        self.setpoint = self._clamp(anchor)
+        self._auto_w = float(self.setpoint)
+        self._pending_apply_from = None
+        self._last_adjust_at = now
+        self._reset_dipper()
+        self._reset_control_tracking()
+        self._stable_since = None
+        self._stable_reported = False
+        self._low_flags.clear()
+        self._low_since = None
+        self._clear_plateau()
+        return self._result("recovering", "probe_regressed", previous)
+
+    def _stale_recovery(self, previous, now):
+        self._last_recovery_at = now
+        if self.setpoint >= self.max_w:
+            return self._result("recovering", "at_maximum", previous)
+        step = min(2, self._max_step_up_w)
+        self.setpoint = self._clamp(self.setpoint + step)
+        self._auto_w = float(self.setpoint)
+        self._pending_apply_from = previous
+        self._last_adjust_at = now
+        self._stable_since = None
+        self._stable_reported = False
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        return self._result("recovering", "fps_stale_recovery", previous)
+
+    def _retarget_step(self, previous, now):
+        deficit = self.target_fps - self.fps
+        ratio_fps = self._smoothed_fps() or self.fps
+        ratio_fps = max(5.0, min(float(ratio_fps), 500.0))
+        adjustment = (
+            deficit
+            * self._auto_w
+            / ratio_fps
+            * self._control_gain
+        )
+        step = max(1, int(math.ceil(max(0.0, adjustment))))
+        step = min(step, self._max_step_up_w)
+        new_setpoint = self._clamp(previous + step)
+        if new_setpoint == previous:
+            return self._result("recovering", "at_maximum", previous)
+        self.setpoint = new_setpoint
+        self._auto_w = float(new_setpoint)
+        self._pending_apply_from = previous
+        self._last_adjust_at = now
+        self._last_recovery_at = now
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        self._stable_since = None
+        self._stable_reported = False
+        self._reset_dipper()
+        self._clear_plateau()
+        if self._rise_stalls == 0:
+            self._rise_anchor_w = previous
+            self._rise_anchor_fps = self.fps
+        if self._rise_check is None:
+            self._rise_check = (now, self.fps)
+        return self._result("recovering", "fps_below_target", previous)
+
+    def adopt_setpoint(self, watts):
+        """Keep a current setpoint across a config edit without restarting the ramp."""
+        kept = self._clamp(watts)
+        self.setpoint = kept
+        self._auto_w = float(kept)
+        self._starting_w = kept
+        self._pending_apply_from = None
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        self._stable_since = None
+        self._stable_reported = False
+        self._clear_plateau()
+        self._reset_dipper()
+        self._reset_control_tracking()
+        return kept
+
+    def retarget(self, target_fps, immediate=True):
+        """Apply a new FPS target in place, preserving the live session."""
+        previous = self.setpoint
+        old_target = self.target_fps
+        self._deferred_retarget = False
+        self.target_fps = max(1, int(target_fps))
+        self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
+        self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
+        self._clear_plateau()
+        self._probe_floor_w = None
+        self._down_anchor_w = None
+        self._down_anchor_samples = 0
+        self._down_anchor_low_samples = 0
+        self._low_flags.clear()
+        self._low_since = None
+        self._pending_apply_from = None
+        self._stable_since = None
+        self._stable_reported = False
+        self._clear_recovery_evidence()
+        self._reset_dipper()
+        self._reset_control_tracking()
+        self._auto_w = float(self.setpoint)
+        if (
+            self.target_fps > old_target
+            and self.fps is not None
+            and self.target_fps - self.fps > 2.0
+        ):
+            if not immediate:
+                self._deferred_retarget = True
+                return self._result("holding", "retarget", previous)
+            now = self._clock()
+            return self._retarget_step(previous, now)
+        return self._result("holding", "retarget", previous)
 
     def step(self, *, fps, signal_reason, gpu_busy=None):
         previous = self.setpoint
@@ -514,17 +740,30 @@ class AutoTdpController:
         ):
             if signal_reason == "fps_stale":
                 self._stale_pending = True
+            reason = (
+                signal_reason if signal_reason != "ok" else "fps_unavailable"
+            )
+            if self._down_anchor_w is not None:
+                return self._pause(reason, previous)
             if self._has_recent_low_fps_evidence(signal_reason, gpu, now):
                 if self._recovery_step_due(now):
-                    return self._recover(previous, now, "fps_stale_recovery")
+                    return self._stale_recovery(previous, now)
                 return self._result(
                     "recovering",
                     "fps_stale_recovery_wait",
                     previous,
                 )
-            reason = signal_reason if signal_reason != "ok" else "fps_unavailable"
-            if reason == "fps_stale" and self._probe_from is None:
-                return self._result("paused", reason, previous)
+            if reason == "fps_stale":
+                self.state = "paused"
+                self.reason = reason
+                return AutoTdpDecision(
+                    setpoint=previous,
+                    state="paused",
+                    reason=reason,
+                    changed=False,
+                    fps=None,
+                    target_fps=self.target_fps,
+                )
             return self._pause(reason, previous)
 
         bridged_stale = self._stale_pending
@@ -533,7 +772,8 @@ class AutoTdpController:
             and self._last_fresh_at is not None
             and now - self._last_fresh_at > self._stale_progress_s
         ):
-            self._reset_stability()
+            self._reset_dipper()
+            self._reset_control_tracking()
             self._reset_qualification_candidates()
             self._gameplay_qualified = False
             self._low_load_qualified = False
@@ -547,21 +787,41 @@ class AutoTdpController:
             self._clear_recovery_evidence()
             return self._restore_starting_tdp(previous, now)
 
+        if self._deferred_retarget:
+            if self.target_fps - self.fps > 2.0:
+                self._deferred_retarget = False
+                return self._retarget_step(previous, now)
+            self._deferred_retarget = False
+
+        delta_fps, dt = self._advance_fps_tracking(now)
+        dipper = self._dipper()
+
+        if self._down_anchor_w is not None:
+            if (
+                self.fps
+                < self.target_fps - self._probe_regression_tolerance()
+            ):
+                self._down_anchor_low_samples += 1
+                if self._down_anchor_low_samples >= 2:
+                    return self._rollback_down_probe(previous, now)
+                self._stable_since = None
+                self._stable_reported = False
+                return self._result("holding", "fps_dip", previous)
+            self._down_anchor_low_samples = 0
+            self._down_anchor_samples += 1
+            if self._down_anchor_samples >= self._probe_confirm_samples:
+                self._down_anchor_w = None
+                self._down_anchor_samples = 0
+
         deficit = self.target_fps - self.fps
         if deficit > 2.0:
             self._last_low_fps_at = now
-            if self._deferred_retarget:
-                self._deferred_retarget = False
-                step = self._rise_step(deficit)
-                self._last_rise_at = now
-                self._low_flags.clear()
-                self._low_since = None
-                self._rise_anchor_w = previous
-                self._rise_anchor_fps = self.fps
-                self._rise_check = (now, self.fps)
-                return self._recover(previous, now, step=step)
             if self._plateau_active:
-                if self.fps < self._plateau_fps - self._plateau_drop_tolerance():
+                if (
+                    self.fps
+                    < self._plateau_fps
+                    - max(1.0, self.target_fps * 0.02)
+                ):
                     self._clear_plateau()
                 else:
                     return self._result("holding", "fps_plateau", previous)
@@ -575,175 +835,63 @@ class AutoTdpController:
             )
             sustained = sum(self._low_flags) >= 2
             if deficit >= self._urgent_deficit_fps:
-                # A big deficit from one sample can still be a loading hitch:
-                # require a second consecutive one before the two-watt jump.
                 sustained = consecutive
-            if self._low_since is not None and now - self._low_since >= 6.0:
-                # Below target for six seconds is a real deficit even if the
-                # samples alternate, so the debounce no longer applies.
+            if (
+                self._low_since is not None
+                and now - self._low_since >= 6.0
+            ):
                 sustained = True
-            if self._probe_from is not None:
-                # A probe that just failed: never debounce its rollback.
-                sustained = True
+            if not sustained:
+                self._stable_since = None
+                self._stable_reported = False
+                return self._result("holding", "fps_dip", previous)
             plateau = self._evaluate_rise(previous, now)
             if plateau is not None:
                 return plateau
-            if not sustained:
-                # One hitch is not a power deficit: wait for it to show up again
-                # instead of ratcheting the setpoint up on every stray frame.
-                return self._result("holding", "fps_dip", previous)
-            # A deficit that has lasted several seconds is not a stray hitch:
-            # keep the one-watt steps but stop waiting the full anti-ratchet
-            # interval between them, so a real recovery takes seconds, not
-            # minutes.
-            sustained_for = now - self._low_since
-            interval = (
-                2.0 if sustained_for >= 6.0 else self._rise_interval_s
+            if previous >= self.max_w:
+                return self._result("recovering", "at_maximum", previous)
+            if now - self._last_adjust_at < self._min_adjust_interval_s:
+                return self._result("holding", "cooldown", previous)
+            return self._run_control(
+                previous,
+                now,
+                dipper=0.0,
+                delta_fps=delta_fps,
+                dt=dt,
+                minimum_up=True,
             )
-            if (
-                now - self._last_rise_at < interval
-                and self.setpoint < self.max_w
-            ):
-                return self._result("holding", "fps_dip_wait", previous)
-            step = self._rise_step(deficit)
-            if (
-                self.setpoint < self.max_w
-                and self.setpoint + step > self._rise_base + self._rise_budget_w
-            ):
-                sustained_for = (
-                    now - self._low_since if self._low_since is not None else 0.0
-                )
-                if sustained_for >= 10.0:
-                    # A genuinely under-powered stretch earns a new budget; a
-                    # series of hitches does not.
-                    self._rise_base = self.setpoint
-                else:
-                    return self._result("holding", "rise_budget", previous)
-            if self._rise_stalls == 0:
-                self._rise_anchor_w = previous
-                self._rise_anchor_fps = self.fps
-            if self._rise_check is None:
-                self._rise_check = (now, self.fps)
-            self._last_rise_at = now
-            self._low_flags.clear()
-            # A marginal deficit gets a one-watt correction so the up/down policy
-            # stays balanced against the one-watt probe; only real under-powering
-            # earns the fast two-watt jump.
-            return self._recover(previous, now, step=step)
+
         if self._plateau_active:
             self._clear_plateau()
-        self._low_flags.append(False)
+        else:
+            self._clear_rise_tracking()
+        self._low_flags.clear()
         self._low_since = None
-
         self._clear_recovery_evidence()
 
         if self._load_shifted(gpu):
             return self._hold("load_shift", previous)
-
         if not self._qualify_gameplay(gpu, now):
-            self._reset_stability()
-            return self._result("holding", "awaiting_gameplay", previous)
-        self._update_gameplay_baseline(gpu)
-
-        if self._probe_from is not None:
-            target_margin = max(0.5, self.target_fps * 0.015)
-            baseline_margin = max(1.0, self.target_fps * 0.02)
-            regressed = (
-                self.fps < self.target_fps - target_margin
-                or (
-                    self._probe_baseline_fps is not None
-                    and self.fps < self._probe_baseline_fps - baseline_margin
-                )
+            self._stable_since = None
+            self._stable_reported = False
+            return self._result(
+                "holding",
+                "awaiting_gameplay",
+                previous,
             )
-            if regressed:
-                return self._recover(previous, now)
-            if self._settle_since is None:
-                self._settle_since = now
-                self._settle_samples = 0
-            self._settle_samples += 1
-            if (
-                now - self._settle_since < self._settle_s
-                or self._settle_samples < 2
-            ):
-                return self._result("optimizing", "settling_probe", previous)
-            if self._cooldown_until <= 0.0:
-                self._cooldown_until = now + self._probe_cooldown_s
-            if now < self._cooldown_until:
-                return self._result("holding", "cooldown", previous)
-            self._clear_probe()
-            self._reset_probe_settlement()
-            self._cooldown_until = 0.0
-            self._reset_stability()
-            return self._result("holding", "probe_stable", previous)
+        self._update_gameplay_baseline(gpu)
 
         if self._active_since is None:
             self._active_since = now
         if now - self._active_since < self._warmup_s:
             return self._result("warming", "warming", previous)
-
-        if now < self._probe_retry_at:
-            return self._result("holding", "cooldown", previous)
-
-        if now < self._cooldown_until:
-            return self._result("holding", "cooldown", previous)
-
-        self._fps_window.append((now, min(self.fps, float(self.target_fps))))
-        window_s = (
-            max(self._stable_s, self._stale_progress_s)
-            if bridged_stale
-            else self._stable_s
+        return self._run_control(
+            previous,
+            now,
+            dipper=dipper,
+            delta_fps=delta_fps,
+            dt=dt,
         )
-        while self._fps_window and now - self._fps_window[0][0] > window_s:
-            self._fps_window.popleft()
-        values = [sample for _at, sample in self._fps_window]
-        # Tolerances scale with the target: 2 FPS of cap jitter is noise at 40 Hz and
-        # unavoidable at 120 Hz, so a fixed band would block probing on fast displays.
-        low_tolerance = max(0.5, self.target_fps * 0.02)
-        spread_tolerance = max(2.0, self.target_fps * 0.04)
-        floor = self.target_fps - low_tolerance
-        median = sorted(values)[len(values) // 2]
-        healthy = [value for value in values if value >= floor]
-        # One isolated dip per window is scene noise, not a reason to throw away the
-        # whole stability window (which starved probing in games with 1 % lows).
-        window_clean = (
-            median >= floor
-            and len(healthy) >= len(values) - 1
-            and (not healthy or max(healthy) - min(healthy) <= spread_tolerance)
-        )
-        if not window_clean:
-            self._reset_stability()
-            return self._result("holding", "building_stability", previous)
-        if self._stable_since is None:
-            self._stable_since = now
-        stable = (
-            now - self._stable_since >= self._stable_s
-            and len(self._fps_window) >= 2
-            and self.fps >= self.target_fps - low_tolerance
-        )
-        if not stable:
-            return self._result("holding", "building_stability", previous)
-
-        self._reset_stability()
-        if self.setpoint <= self.min_w:
-            return self._result("holding", "at_minimum", previous)
-        if self._probe_floor_w is not None and self.setpoint <= self._probe_floor_w:
-            return self._result("holding", "probe_floor", previous)
-        down_step = 1
-        fps = self._smoothed_fps()
-        if fps is not None and fps > 0 and self.setpoint > 0:
-            headroom = fps - self.target_fps
-            if headroom >= max(10.0, self.target_fps * 0.75):
-                estimate = math.ceil(headroom * self.setpoint / fps)
-                down_step = max(1, min(3, estimate))
-        self._probe_from = self.setpoint
-        self._probe_baseline_fps = sum(values) / len(values)
-        self.setpoint = self._clamp(self.setpoint - down_step)
-        self._settle_since = now
-        self._settle_samples = 0
-        self._cooldown_until = 0.0
-        self._probe_retry_at = 0.0
-        self._pending_apply_from = previous
-        return self._result("optimizing", "probe_down", previous)
 
     def confirm_apply(self):
         self._pending_apply_from = None
@@ -752,6 +900,8 @@ class AutoTdpController:
         previous = self.setpoint
         if self._pending_apply_from is not None:
             self.setpoint = self._clamp(self._pending_apply_from)
+            self._auto_w = float(self.setpoint)
+            self._pending_apply_from = None
         return self._pause(reason, previous)
 
     def pause(self, reason):

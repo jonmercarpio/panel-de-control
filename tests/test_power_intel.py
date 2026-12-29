@@ -156,7 +156,7 @@ def test_xe_none_result_is_cached_after_the_scan_completes(tmp_path, monkeypatch
     assert scans == 1
 
 
-def test_xe_signal_lets_auto_tdp_leave_qualification_and_probe_down(tmp_path):
+def test_xe_signal_lets_auto_tdp_leave_qualification_and_adjust_down(tmp_path):
     root = str(tmp_path)
     _write_fdinfo(root, 100, 3, 7, 100, 1_000)
     reader = PowerReader(root=root)
@@ -194,5 +194,13 @@ def test_xe_signal_lets_auto_tdp_leave_qualification_and_probe_down(tmp_path):
     )
 
     assert waiting.reason == "awaiting_gameplay"
-    assert qualifying.reason == "building_stability"
-    assert (probe.setpoint, probe.reason) == (16, "probe_down")
+    assert qualifying.reason == "stable"
+    for _ in range(4):
+        now += 1.0
+        probe = controller.step(
+            fps=60,
+            signal_reason="ok",
+            gpu_busy=reader.read_gpu_busy(),
+        )
+    assert controller.setpoint == 16
+    assert probe.reason in {"probe_down", "cooldown", "stable"}

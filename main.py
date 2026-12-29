@@ -6765,7 +6765,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             min_w=minimum,
             max_w=active,
             target_fps=config["target_fps"],
-            probe_cooldown_s=4.0,
+            min_adjust_interval_s=2.0,
         )
         self._auto_context = context
         self._auto_setpoint = self._auto_controller.setpoint

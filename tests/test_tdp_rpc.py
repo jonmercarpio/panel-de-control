@@ -1514,7 +1514,7 @@ def test_auto_tick_uses_the_real_xe_reader_to_qualify_gameplay(Plugin, tmp_path)
     write_fdinfo(700, 2_000)
     asyncio.run(p._auto_tick())
 
-    assert p._auto_status["reason"] == "building_stability"
+    assert p._auto_status["reason"] == "stable"
 
 
 def test_auto_tick_does_not_block_event_loop_while_stopping_stats(Plugin):
