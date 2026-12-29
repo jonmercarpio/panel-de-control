@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.112.3](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.2...panel-de-control-v0.112.3) (2026-12-29)
+
+
+### Español
+
+* **auto‑tdp:** escala la recuperación urgente desde el ratio de potencia en vivo, usando el último punto estable como mínimo.
+
+### English
+
+* **auto-tdp:** scale urgent recovery from the live power ratio, using the last stable setpoint as a minimum.
+
+### Italiano
+
+* **auto-tdp:** scala il recupero urgente dal rapporto di potenza live, usando l'ultimo setpoint stabile come minimo.
+
+### Deutsch
+
+* **auto-tdp:** skaliert die dringende Erholung anhand des aktuellen Leistungsverhältnisses und nutzt den letzten stabilen Sollwert als Minimum.
+
+### Português (Brasil)
+
+* **auto-tdp:** dimensiona a recuperação urgente pelo ratio de potência ao vivo, usando o último setpoint estável como mínimo.
+
+### Français
+
+* **auto-tdp:** dimensionne la reprise urgente à partir du ratio de puissance en direct, en utilisant la dernière consigne stable comme minimum.
+
 ## [0.112.2](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.112.1...panel-de-control-v0.112.2) (2026-12-29)
 
 
