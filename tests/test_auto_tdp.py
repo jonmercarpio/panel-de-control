@@ -280,6 +280,29 @@ def test_urgent_deficit_restores_the_last_stable_setpoint_immediately():
     )
 
 
+def test_urgent_recovery_scales_from_live_power_after_a_long_light_scene():
+    control = controller(
+        initial=15,
+        minimum=5,
+        maximum=75,
+        target=70,
+        stable_s=1,
+    )
+    step(control, fps=75, gpu=95)
+    stable = step(control, fps=75, gpu=95, after=1)
+    assert stable.reason == "probe_stable"
+    assert control._last_stable_w == 15
+
+    recovered = step(control, fps=41, gpu=95, after=1)
+
+    # deficit 29 FPS on 15 W / 41 FPS => ~10 W jump, not just the 1 W floor.
+    assert recovered.setpoint == 25
+    assert (recovered.state, recovered.reason) == (
+        "recovering",
+        "fps_below_target",
+    )
+
+
 def test_low_fps_recovery_marks_the_failed_setpoint_as_a_floor():
     control = controller(initial=23, minimum=5, maximum=75, target=60)
 
@@ -330,8 +353,12 @@ def test_probe_floor_still_allows_upward_recovery():
     lowered = step(control, fps=30, gpu=95, after=1)
     raised = step(control, fps=30, gpu=95, after=2)
 
-    assert (lowered.reason, lowered.setpoint) == ("fps_dip", 24)
-    assert raised.setpoint > 24
+    assert (lowered.state, lowered.reason) == (
+        "recovering",
+        "fps_below_target",
+    )
+    assert lowered.setpoint > 24
+    assert raised.setpoint >= lowered.setpoint
     assert raised.reason == "fps_below_target"
 
 

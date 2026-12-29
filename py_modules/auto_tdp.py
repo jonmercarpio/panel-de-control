@@ -92,6 +92,7 @@ class AutoTdpController:
         control_gain=0.9,
         damper_factor=-0.1,
         max_step_up_w=4,
+        max_urgent_up_w=12,
         max_step_down_w=1,
         min_adjust_interval_s=1.0,
         probe_confirm_samples=3,
@@ -117,6 +118,7 @@ class AutoTdpController:
         self._control_gain = max(0.01, float(control_gain))
         self._damper_factor = float(damper_factor)
         self._max_step_up_w = max(1, int(max_step_up_w))
+        self._max_urgent_up_w = max(1, int(max_urgent_up_w))
         self._max_step_down_w = max(1, int(max_step_down_w))
         self._min_adjust_interval_s = max(0.0, float(min_adjust_interval_s))
         self._probe_confirm_samples = max(1, int(probe_confirm_samples))
@@ -439,20 +441,27 @@ class AutoTdpController:
             self._rise_check = (now, self.fps)
         return self._result("recovering", "fps_below_target", previous)
 
-    def _urgent_restore_available(self, previous, gpu, deficit):
+    def _urgent_recovery_available(self, gpu, deficit):
         return bool(
             self._gameplay_qualified
             and gpu is not None
             and gpu >= self._qualification_gpu
-            and self._last_stable_w is not None
-            and self._last_stable_w > previous
             and deficit >= self._urgent_deficit_fps
         )
 
-    def _restore_last_stable(self, previous, now):
-        target = self._clamp(self._last_stable_w)
+    def _urgent_recover(self, previous, now, deficit):
+        ratio = self._auto_w / max(float(self.fps), 5.0)
+        estimate = previous + max(
+            1,
+            int(math.ceil(deficit * ratio * self._control_gain)),
+        )
+        target = estimate
+        if self._last_stable_w is not None and self._last_stable_w > previous:
+            target = max(target, self._last_stable_w)
+        target = min(target, previous + self._max_urgent_up_w)
+        target = self._clamp(target)
         if target <= previous:
-            return None
+            return self._result("recovering", "at_maximum", previous)
         self.setpoint = target
         self._auto_w = float(target)
         self._pending_apply_from = previous
@@ -469,6 +478,11 @@ class AutoTdpController:
             self._low_flags.append(True)
         if self._low_since is None:
             self._low_since = now
+        if self._rise_stalls == 0:
+            self._rise_anchor_w = previous
+            self._rise_anchor_fps = self.fps
+        if self._rise_check is None:
+            self._rise_check = (now, self.fps)
         return self._result("recovering", "fps_below_target", previous)
 
     def _evaluate_rise(self, previous, now):
@@ -757,8 +771,8 @@ class AutoTdpController:
                 self.fps
                 < self.target_fps - self._probe_regression_tolerance()
             ):
-                if self._urgent_restore_available(previous, gpu, deficit):
-                    return self._restore_last_stable(previous, now)
+                if self._urgent_recovery_available(gpu, deficit):
+                    return self._urgent_recover(previous, now, deficit)
                 return self._rollback_down_probe(previous, now)
             self._down_anchor_samples += 1
             if self._down_anchor_samples >= self._probe_confirm_samples:
@@ -775,8 +789,8 @@ class AutoTdpController:
                     self._clear_plateau()
                 else:
                     return self._result("holding", "fps_plateau", previous)
-            if self._urgent_restore_available(previous, gpu, deficit):
-                return self._restore_last_stable(previous, now)
+            if self._urgent_recovery_available(gpu, deficit):
+                return self._urgent_recover(previous, now, deficit)
             self._low_flags.append(True)
             if self._low_since is None:
                 self._low_since = now
