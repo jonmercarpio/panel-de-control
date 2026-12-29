@@ -1,23 +1,26 @@
 """Auto-TDP controller.
 
-Holds a target FPS as a floor: raise watts when the game runs under target, lower
-them when it has headroom. The key subtlety is that the *same* wattage can hold
-target in an easy scene but fall far short in a heavy one (12 W may be 60 FPS in a
-menu yet 24 FPS under game load), so:
+Treats the target FPS as a *minimum*: raise watts when the game runs under it, and
+only lower when there is clear headroom above it — so the minimum is met but battery
+is not wasted holding more power than needed.
+
+The key subtlety is that the *same* wattage can meet the minimum in an easy scene
+but fall far short in a heavy one (12 W may be 60 FPS in a menu yet 24 FPS under
+game load), so:
 
 - We only steer once the GPU is actually working (``game_gate_gpu``). Below that —
   menus, loading, idle — we hold instead of mistaking easy FPS for headroom.
-- We keep ``last_good_w``, the most recent watts that held target during real
-  gameplay. When load jumps (closed area -> open area) and FPS crashes, an *urgent*
-  step jumps straight back toward that point instead of crawling one watt at a time.
+- We keep ``last_good_w``, the most recent watts that met the minimum. When load
+  jumps (closed area -> open area) and FPS crashes, an *urgent* step jumps straight
+  back toward that point instead of crawling one watt at a time.
 
 The core law is a ratio controller — scale every watt change by the live
 watts-per-FPS ratio so it converges without oscillating:
 
     next = tdp + (target - fps) * (tdp / fps) * gain
 
-Everything else is a few scalars (a floor, a plateau check, a game gate) rather
-than the many interacting state machines of earlier revisions.
+Everything else is a few scalars: a floor, a small hold band, a plateau check, and
+a game gate.
 """
 
 from dataclasses import dataclass
@@ -280,7 +283,8 @@ class AutoTdpController:
         tol = self._target_tolerance()
         band = self._down_margin_fps()
 
-        # At or above target.
+        # At or above the minimum FPS: satisfied. Lower only when clearly above the
+        # minimum (save battery), hold in the small band just above it.
         if self.fps >= self.target_fps - tol:
             self._low_streak = 0
             if self.fps <= self.target_fps + band:
