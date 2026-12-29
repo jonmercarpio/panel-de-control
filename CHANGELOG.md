@@ -3,9 +3,29 @@
 ## [0.111.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.111.0...panel-de-control-v0.111.1) (2026-12-29)
 
 
-### Bug Fixes
+### Español
 
-* **auto-tdp:** adjust setpoint every second ([a176001](https://github.com/jonmercarpio/panel-de-control/commit/a176001cc2cc7619b0dccf972b6be17a962bb8fa))
+* **auto‑tdp:** ajusta el punto de consigna cada segundo.
+
+### English
+
+* **auto-tdp:** adjust setpoint every second.
+
+### Italiano
+
+* **auto-tdp:** regola il setpoint ogni secondo.
+
+### Deutsch
+
+* **auto-tdp:** passt den Sollwert jede Sekunde an.
+
+### Português (Brasil)
+
+* **auto-tdp:** ajusta o setpoint a cada segundo.
+
+### Français
+
+* **auto-tdp:** ajuste la consigne chaque seconde.
 
 ## [0.111.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.110.5...panel-de-control-v0.111.0) (2026-12-29)
 
