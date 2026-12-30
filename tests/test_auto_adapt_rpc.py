@@ -308,8 +308,8 @@ def test_unconfirmed_probe_is_rolled_back_and_never_learned(
 
     _run_loop_ticks(p, reads, monkeypatch)
 
-    assert p._auto_setpoint == 17
-    assert p._tdp_backend._applied == 17
+    assert p._auto_setpoint == 18
+    assert p._tdp_backend._applied == 18
     assert p._auto_status["state"] == "paused"
     assert p._auto_status["reason"] == "apply_unconfirmed"
     assert learned == []

@@ -194,4 +194,4 @@ def test_xe_signal_lets_auto_tdp_leave_qualification_and_adjust_down(tmp_path):
 
     assert waiting.reason == "awaiting_gameplay"
     assert qualifying.reason == "stable"
-    assert (probe.setpoint, probe.reason) == (15, "probe_down")
+    assert (probe.setpoint, probe.reason) == (16, "probe_down")

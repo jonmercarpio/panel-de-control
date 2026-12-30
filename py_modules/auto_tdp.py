@@ -223,11 +223,12 @@ class AutoTdpController:
         return self._clamp(min(target, self.setpoint + self._urgent_up_w))
 
     def _down_step_watts(self, fps_per_watt):
-        """Largest step whose FPS cost stays inside the sustained headroom."""
+        """Largest step that keeps the hold band above target after lowering."""
+        band = self._down_margin_fps()
         headroom = min(self._recent_fps) - self.target_fps
-        if headroom <= self._down_margin_fps():
+        if headroom <= band:
             return 0
-        step = int((headroom - 1e-6) / max(fps_per_watt, 1e-6))
+        step = int((headroom - band) / max(fps_per_watt, 1e-6))
         return min(self._max_down_step_w, max(0, step))
 
     def _lower(self, previous, now, step):

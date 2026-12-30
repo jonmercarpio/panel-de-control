@@ -63,6 +63,18 @@ def test_clear_headroom_steps_down_by_sustained_surplus():
     assert (first.setpoint, first.reason) == (36, "probe_down")
 
 
+def test_near_target_headroom_is_buffered_not_spent():
+    # 66 FPS at 22 W is only ~6 FPS above target; a step would eat the hold band
+    # and dip below target (the near-target hunt), so it must hold.
+    control = controller(initial=22, minimum=5, maximum=75, target=60)
+
+    for _ in range(6):
+        control.clock.advance(1)
+        control.step(fps=66.4, signal_reason="ok", gpu_busy=95)
+
+    assert control.setpoint == 22
+
+
 def test_holds_when_just_above_minimum():
     # ...but once near the minimum it holds (no thrashing below target).
     control = controller(initial=20, minimum=5, maximum=75, target=60)
