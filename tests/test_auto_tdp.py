@@ -131,6 +131,30 @@ def test_closed_area_then_open_area_raises_fast():
     assert restored.reason == "fps_below_target"
 
 
+def test_small_shortfall_is_held_as_sample_noise():
+    control = controller(initial=20, minimum=5, maximum=75, target=60)
+
+    for _ in range(4):
+        control.clock.advance(1)
+        result = control.step(fps=58, signal_reason="ok", gpu_busy=95)
+
+    assert control.setpoint == 20
+    assert result.reason in ("stable", "probe_stable")
+
+
+def test_urgent_raise_waits_for_settle_before_another_jump():
+    control = controller(initial=12, minimum=5, maximum=75, target=60)
+
+    first = step(control, fps=24, gpu=95)
+    raised = control.setpoint
+    holding = step(control, fps=30, gpu=95, after=1.5)
+    later = step(control, fps=30, gpu=95, after=3.0)
+
+    assert first.reason == "fps_below_target"
+    assert (holding.setpoint, holding.reason) == (raised, "fps_settling")
+    assert later.setpoint > raised
+
+
 def test_urgent_deficit_jumps_by_ratio_not_crawling():
     control = controller(initial=12, minimum=5, maximum=40, target=60)
 

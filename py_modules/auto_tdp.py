@@ -165,7 +165,8 @@ class AutoTdpController:
         return self._clamp(int(math.floor(self.setpoint * 0.7 + 0.5)))
 
     def _target_tolerance(self):
-        return max(0.5, self.target_fps * 0.02)
+        # Absorb half-second sample noise (a few FPS) around the minimum.
+        return max(1.5, self.target_fps * 0.05)
 
     def _down_margin_fps(self):
         return float(max(3, min(5, round(self.target_fps * 0.08))))
@@ -324,6 +325,14 @@ class AutoTdpController:
         self._stable_reported = False
         self._stable_since = None
         error = self.target_fps - self.fps
+
+        # Let a recent raise show up before jumping again (prevents chained
+        # urgent jumps from stacking to a huge overshoot).
+        if (
+            self._raise_w is not None
+            and now - self._raise_at < self._plateau_settle_s
+        ):
+            return self._result("holding", "fps_settling", previous)
 
         # Closed→open recovery: jump straight back toward the last watts that held
         # target instead of climbing back one step at a time.
