@@ -403,17 +403,24 @@ class GamescopePerf:
         with self._lock:
             self._frames.clear()
 
-    def fps(self) -> float | None:
-        """Frames per second over the last half second for the focused app, None when nothing recent."""
+    def sample(self) -> tuple[float | None, float | None, float | None]:
+        """(fps over the last half second, newest frame time, age of that frame) for the focused app."""
         app_id = self._app_id()
         now = self._clock()
         with self._lock:
             recent = [(n, ns) for at, app, n, ns, _longest in self._frames if app == app_id and now - at <= WINDOW_S]
             newest = self._frames[-1][0] if self._frames else None
+        if newest is None:
+            return None, None, None
+        age = max(0.0, now - newest)
         total_ns = sum(ns for _n, ns in recent)
-        if not recent or newest is None or now - newest > STALE_S or total_ns <= 0:
-            return None
-        return sum(n for n, _ns in recent) * 1e9 / total_ns
+        if not recent or age > STALE_S or total_ns <= 0:
+            return None, newest, age
+        return sum(n for n, _ns in recent) * 1e9 / total_ns, newest, age
+
+    def fps(self) -> float | None:
+        """Frames per second over the last half second for the focused app, None when nothing recent."""
+        return self.sample()[0]
 
     def frames_since(self, after: float) -> tuple[float | None, list[tuple[float, int]]]:
         """Focused app's frames recorded after `after`, one entry per frame, and the newest record time."""

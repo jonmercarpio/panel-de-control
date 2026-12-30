@@ -110,7 +110,7 @@ class AutoTdpController:
         gain=0.9,
         up_step_w=6,
         urgent_up_w=24,
-        down_step_w=1,
+        max_down_step_w=4,
         min_interval_s=1.0,
         stable_s=8.0,
         game_gate_gpu=35.0,
@@ -126,7 +126,7 @@ class AutoTdpController:
         self._gain = max(0.01, float(gain))
         self._up_step_w = max(1, int(up_step_w))
         self._urgent_up_w = max(1, int(urgent_up_w))
-        self._down_step_w = max(1, int(down_step_w))
+        self._max_down_step_w = max(1, int(max_down_step_w))
         self._min_interval_s = max(0.0, float(min_interval_s))
         self._stable_s = max(0.0, float(stable_s))
         self._game_gate_gpu = max(0.0, float(game_gate_gpu))
@@ -222,8 +222,16 @@ class AutoTdpController:
         target = max(estimate, self._last_good_w)
         return self._clamp(min(target, self.setpoint + self._urgent_up_w))
 
-    def _lower(self, previous, now):
-        new_w = self._clamp(self.setpoint - self._down_step_w)
+    def _down_step_watts(self, fps_per_watt):
+        """Largest step whose FPS cost stays inside the sustained headroom."""
+        headroom = min(self._recent_fps) - self.target_fps
+        if headroom <= self._down_margin_fps():
+            return 0
+        step = int((headroom - 1e-6) / max(fps_per_watt, 1e-6))
+        return min(self._max_down_step_w, max(0, step))
+
+    def _lower(self, previous, now, step):
+        new_w = self._clamp(self.setpoint - step)
         if new_w < self._floor_w:
             new_w = self._floor_w
         if new_w == self.setpoint:
@@ -285,22 +293,20 @@ class AutoTdpController:
                 )
 
         tol = self._target_tolerance()
-        band = self._down_margin_fps()
         fps_per_watt = self.fps / max(float(self.setpoint), 1.0)
 
-        # Target FPS is a minimum. Step down only for *sustained* headroom that is
-        # large enough that a single down-step won't carry FPS back under the
-        # minimum — scaled by live FPS-per-watt (at low TDP one watt can move FPS
-        # by 10+, so a fixed band just oscillates). Otherwise hold.
+        # Target FPS is a minimum. Step down only for *sustained* headroom that
+        # covers the FPS the step would cost, sized by live FPS-per-watt (at low
+        # TDP one watt can move FPS by 10+, so a fixed step just oscillates).
         if self.fps >= self.target_fps - tol:
             self._low_streak = 0
-            down_margin = max(band, fps_per_watt * self._down_step_w)
-            if min(self._recent_fps) > self.target_fps + down_margin:
+            step = self._down_step_watts(fps_per_watt)
+            if step >= 1:
                 self._clear_raise()
                 self._stable_since = None
                 if self.setpoint <= self._floor_w:
                     return self._result("holding", "probe_floor", previous)
-                return self._lower(previous, now)
+                return self._lower(previous, now, step)
             if self._stable_since is None:
                 self._stable_since = now
             self._last_good_w = self.setpoint

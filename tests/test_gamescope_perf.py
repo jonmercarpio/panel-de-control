@@ -154,6 +154,20 @@ def test_old_gamescope_without_perf_query_is_left_alone(short_root, python):
         fake.close()
 
 
+def test_sample_exposes_newest_frame_time_and_age(tmp_path):
+    now = [10.0]
+    perf = gp.GamescopePerf(
+        app_id=lambda: 7, root=str(tmp_path), clock=lambda: now[0]
+    )
+    perf._record(7, 16_666_667, at=9.8)
+
+    fps, newest, age = perf.sample()
+
+    assert round(fps) == 60
+    assert newest == 9.8
+    assert round(age, 2) == 0.2
+
+
 def test_no_frames_means_no_reading(tmp_path):
     now = [100.0]
     perf = gp.GamescopePerf(app_id=lambda: 7, root=str(tmp_path), clock=lambda: now[0])

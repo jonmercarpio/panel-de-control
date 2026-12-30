@@ -308,8 +308,8 @@ def test_unconfirmed_probe_is_rolled_back_and_never_learned(
 
     _run_loop_ticks(p, reads, monkeypatch)
 
-    assert p._auto_setpoint == 19
-    assert p._tdp_backend._applied == 19
+    assert p._auto_setpoint == 17
+    assert p._tdp_backend._applied == 17
     assert p._auto_status["state"] == "paused"
     assert p._auto_status["reason"] == "apply_unconfirmed"
     assert learned == []
@@ -923,6 +923,48 @@ def test_game_exit_applies_global_auto_floor_while_ui_is_active(Plugin):
     assert p._tdp_backend._levels == (15, 15, 15)
     assert p._auto_controller is None
     assert p._auto_setpoint is None
+
+
+def test_auto_fps_reading_prefers_perf_sample_and_falls_back_to_fifo(Plugin):
+    p = Plugin()
+    p._init()
+    p._gamescope_stats.read = lambda: {
+        "fps": 20.0,
+        "focus": "g",
+        "age_s": 4.9,
+        "sample_at": 10.0,
+        "available": True,
+        "reason": "ok",
+    }
+    p._perf_reader_running = True
+    p._gamescope_perf.sample = lambda: (59.5, 99.5, 0.5)
+
+    reading = p._auto_fps_reading()
+
+    assert (reading["fps"], reading["sample_at"], reading["reason"]) == (
+        59.5,
+        99.5,
+        "ok",
+    )
+    assert reading["focus"] == "g"
+
+    p._gamescope_perf.sample = lambda: (None, None, None)
+    assert p._auto_fps_reading()["fps"] == 20.0
+
+
+def test_auto_tdp_starts_the_per_frame_reader(Plugin, monkeypatch):
+    p = Plugin()
+    p._init()
+    started = []
+    main = sys.modules["main"]
+    monkeypatch.setattr(main, "gamescope_perf_sockets", lambda root: ["/gamescope-0"])
+    monkeypatch.setattr(p._gamescope_perf, "start", lambda: started.append("perf"))
+    monkeypatch.setattr(p._gamescope_stats, "start", lambda: started.append("stats"))
+    p._auto_stats_reader_active = True
+
+    asyncio.run(p._apply_stats_reader())
+
+    assert started == ["perf", "stats"]
 
 
 def test_auto_tick_needs_a_second_low_sample_before_raising(Plugin):

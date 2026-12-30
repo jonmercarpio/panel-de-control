@@ -49,8 +49,18 @@ def test_headroom_lowers_to_save_battery_but_keeps_minimum():
     first = step(control, fps=119, gpu=95, after=1)
     second = step(control, fps=119, gpu=95, after=1)
 
-    assert (first.setpoint, first.reason) == (23, "probe_down")
-    assert (second.setpoint, second.reason) == (22, "probe_down")
+    assert (first.setpoint, first.reason) == (20, "probe_down")
+    assert (second.setpoint, second.reason) == (17, "probe_down")
+
+
+def test_clear_headroom_steps_down_by_sustained_surplus():
+    # At 40 W / 106 FPS one watt costs ~2.65 FPS, so clear headroom lowers 4 W
+    # in one sample instead of crawling down 1 W at a time.
+    control = controller(initial=40, minimum=5, maximum=75, target=60)
+
+    first = step(control, fps=106, gpu=95, after=1)
+
+    assert (first.setpoint, first.reason) == (36, "probe_down")
 
 
 def test_holds_when_just_above_minimum():

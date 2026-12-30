@@ -6616,13 +6616,18 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     async def _apply_stats_reader(self):
         kiosk = self._kiosk_wants_fps()
-        perf_wanted = kiosk or self._hud_v2_needs_frames()
+        auto = bool(getattr(self, "_auto_stats_reader_active", False))
+        perf_wanted = (
+            kiosk
+            or self._hud_v2_needs_frames()
+            or (auto and bool(gamescope_perf_sockets("/")))
+        )
         if perf_wanted:
             self._gamescope_perf.start()
         elif getattr(self, "_perf_reader_running", False):
             await asyncio.to_thread(self._gamescope_perf.stop)
         self._perf_reader_running = perf_wanted
-        wanted = bool(getattr(self, "_auto_stats_reader_active", False)) or perf_wanted
+        wanted = auto or perf_wanted
         if wanted == getattr(self, "_stats_reader_running", False):
             return
         self._stats_reader_running = wanted
@@ -6632,7 +6637,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
             await asyncio.to_thread(self._gamescope_stats.stop)
 
     def _release_stats_readers_sync(self) -> None:
-        if getattr(self, "_perf_reader_running", False) and not self._kiosk_wants_fps():
+        if (
+            getattr(self, "_perf_reader_running", False)
+            and not self._kiosk_wants_fps()
+            and not getattr(self, "_auto_stats_reader_active", False)
+        ):
             self._gamescope_perf.stop()
             self._perf_reader_running = False
         if getattr(self, "_stats_reader_running", False) and not getattr(self, "_auto_stats_reader_active", False):
@@ -7143,6 +7152,25 @@ class Plugin(AmbientRpc, HudV2Rpc):
             }
         return self._record_auto_status(decision, reading)
 
+    def _auto_fps_reading(self):
+        """Prefer per-frame timings (0.5 s windows); fall back to the 300-frame FIFO."""
+        stats_reading = self._gamescope_stats.read()
+        if stats_reading.get("reason") == "no_game_focus":
+            return stats_reading
+        if not getattr(self, "_perf_reader_running", False):
+            return stats_reading
+        fps, sample_at, age = self._gamescope_perf.sample()
+        if fps is None:
+            return stats_reading
+        return {
+            "fps": fps,
+            "focus": stats_reading.get("focus"),
+            "age_s": age,
+            "sample_at": sample_at,
+            "available": True,
+            "reason": "ok",
+        }
+
     async def _auto_tick(self):
         async def inactive(reason):
             await self._sync_auto_stats_reader(False)
@@ -7194,7 +7222,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
         context = self._auto_context
         appid = self._current_appid
-        reading = self._gamescope_stats.read()
+        reading = self._auto_fps_reading()
         if self._ui_active:
             return self._hold_auto_session("ui_active", reading)
         focus_lost = (
