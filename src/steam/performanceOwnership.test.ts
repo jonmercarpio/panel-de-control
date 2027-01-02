@@ -1,6 +1,7 @@
+// @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ owner: vi.fn(), game: vi.fn(), profile: vi.fn(), controls: vi.fn(), write: vi.fn(), enable: vi.fn(), diagnostic: vi.fn(), capabilities: vi.fn(), update: vi.fn(), syncProfile: vi.fn(), clientGet: vi.fn(), clientSet: vi.fn() }));
-vi.mock("../api", () => ({ getGamePowerOwner: mocks.owner, updateGameSteamSetting: mocks.update }));
+vi.mock("../api", () => ({ getGamePowerOwner: mocks.owner, updateGameSteamSetting: mocks.update, getUiPrefs: vi.fn(async () => ({})), setUiPrefs: vi.fn(async () => true) }));
 vi.mock("../tdp/runningGame", () => ({ readRunningGame: mocks.game }));
 vi.mock("./performanceSettingsRuntime", () => ({ createPerformanceSettingsDeps: () => ({ steamOs: mocks.capabilities, settings: { get: mocks.clientGet, set: mocks.clientSet } }) }));
 vi.mock("./performanceSettings", () => ({ readPerformanceSettings: mocks.controls, writePerformanceSetting: mocks.write, steamFpsCapValue: (options: number[], target: number) => options.filter((value) => value > 0).sort((a, b) => a - b).find((value) => value >= target) ?? null }));
@@ -18,6 +19,8 @@ beforeEach(() => {
   mocks.game.mockReturnValue(game); mocks.owner.mockResolvedValue(owned); mocks.profile.mockReturnValue("game");
   mocks.controls.mockReturnValue([{ id: "sharpness", kind: "slider", value: 5 }, { id: "vrr", kind: "toggle", value: false }, { id: "reset", kind: "action" }]);
   mocks.write.mockResolvedValue({ status: "request_sent" });
+  mocks.clientGet.mockReset(); mocks.clientSet.mockReset();
+  window.localStorage.clear();
 });
 afterEach(async () => { stop?.(); stop = undefined; await flush(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -154,6 +157,85 @@ describe("Auto-TDP Steam FPS cap", () => {
       ["gamescope_disable_framelimit", false],
       ["gamescope_app_target_framerate", 60],
     ]);
+  });
+
+  it("restores the previous Steam client FPS settings when the toggle turns off", async () => {
+    const values: Record<string, unknown> = {
+      gamescope_enable_app_target_framerate: false,
+      gamescope_disable_framelimit: true,
+      gamescope_app_target_framerate: 30,
+    };
+    mocks.owner.mockResolvedValue(capped());
+    mocks.controls.mockReturnValue([]);
+    mocks.clientGet.mockImplementation((name: string) => values[name]);
+    mocks.clientSet.mockImplementation((name: string, value: unknown) => { values[name] = value; });
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(values).toEqual({
+      gamescope_enable_app_target_framerate: true,
+      gamescope_disable_framelimit: false,
+      gamescope_app_target_framerate: 60,
+    });
+    mocks.owner.mockResolvedValue(capped({ auto_fps_cap: { enabled: false, target_fps: null } }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(values).toEqual({
+      gamescope_enable_app_target_framerate: false,
+      gamescope_disable_framelimit: true,
+      gamescope_app_target_framerate: 30,
+    });
+    expect(mocks.diagnostic).toHaveBeenCalledWith("control", { status: "auto_fps_restored" });
+  });
+
+  it("restores the previous perf control FPS limit when the toggle turns off", async () => {
+    let frameRate = 30;
+    mocks.owner.mockResolvedValue(capped());
+    mocks.controls.mockImplementation(() => [
+      { id: "disableFrameLimit", kind: "toggle", value: false },
+      { id: "appFrameRate", kind: "options", value: frameRate, options: [{ value: 30, label: "30" }, { value: 60, label: "60" }] },
+    ]);
+    mocks.write.mockImplementation(async (_deps: unknown, _context: unknown, id: string, value: number) => {
+      if (id === "appFrameRate") frameRate = value;
+      return { status: "request_sent" };
+    });
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(frameRate).toBe(60);
+    mocks.owner.mockResolvedValue(capped({ auto_fps_cap: { enabled: false, target_fps: null } }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(frameRate).toBe(30);
+  });
+
+  it("restores the global Steam profile when the plugin enabled the game profile", async () => {
+    const values: Record<string, unknown> = {
+      gamescope_enable_app_target_framerate: true,
+      gamescope_disable_framelimit: false,
+      gamescope_app_target_framerate: 60,
+    };
+    mocks.owner.mockResolvedValue(capped());
+    mocks.profile.mockReturnValueOnce("global").mockReturnValue("game");
+    mocks.controls.mockReturnValue([]);
+    mocks.clientGet.mockImplementation((name: string) => values[name]);
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(mocks.syncProfile).toHaveBeenCalledExactlyOnceWith("game", 42);
+    mocks.owner.mockResolvedValue(capped({ auto_fps_cap: { enabled: false, target_fps: null } }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mocks.syncProfile).toHaveBeenLastCalledWith("global", 42);
+  });
+
+  it("keeps the restore snapshot across a plugin reload", async () => {
+    const values: Record<string, unknown> = {
+      gamescope_enable_app_target_framerate: true,
+      gamescope_disable_framelimit: false,
+      gamescope_app_target_framerate: 30,
+    };
+    mocks.owner.mockResolvedValue(capped());
+    mocks.controls.mockReturnValue([]);
+    mocks.clientGet.mockImplementation((name: string) => values[name]);
+    mocks.clientSet.mockImplementation((name: string, value: unknown) => { values[name] = value; });
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(values.gamescope_app_target_framerate).toBe(60);
+    stop(); stop = undefined; await flush();
+    mocks.owner.mockResolvedValue(capped({ auto_fps_cap: { enabled: false, target_fps: null } }));
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(values.gamescope_app_target_framerate).toBe(30);
   });
 
   it("does not switch profiles without explicit PDC ownership on supported devices", async () => {
