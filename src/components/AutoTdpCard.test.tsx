@@ -15,7 +15,10 @@ vi.mock("@decky/ui", () => ({
     return <div>{props.label}</div>;
   },
   ToggleField: (props: Record<string, any>) => {
-    captured.toggles[String(props.label)] = props;
+    const text = (node: any): string => typeof node === "string" ? node
+      : Array.isArray(node) ? node.map(text).join("")
+        : node?.props?.children ? text(node.props.children) : "";
+    captured.toggles[text(props.label)] = props;
     return <div>{props.label}{props.description}</div>;
   },
 }));
@@ -124,10 +127,9 @@ describe("AutoTdpCard", () => {
     const onSteamFpsCap = vi.fn();
     renderCard({ config: { ...config, steam_fps_cap: true }, onSteamFpsCap });
 
-    expect(captured.toggles["tdp.auto.steam_fps_cap.label"]).toMatchObject({
-      checked: true,
-      description: "tdp.auto.steam_fps_cap.hint",
-    });
+    expect(captured.toggles["tdp.auto.steam_fps_cap.label"]).toMatchObject({ checked: true });
+    expect(screen.getByText("tdp.auto.steam_fps_cap.label")).toBeTruthy();
+    expect(screen.getByText("tdp.auto.steam_fps_cap.hint")).toBeTruthy();
     captured.toggles["tdp.auto.steam_fps_cap.label"].onChange(false);
     expect(onSteamFpsCap).toHaveBeenCalledWith(false);
   });

@@ -1631,7 +1631,7 @@ export const it: Record<string, string> = {
   "tdp.auto.target.label": "FPS obiettivo",
   "tdp.auto.target.hint": "Imposta lo stesso limite FPS nel gioco.",
   "tdp.auto.steam_fps_cap.label": "Limite FPS di Steam",
-  "tdp.auto.steam_fps_cap.hint": "Attiva il profilo Steam del gioco e imposta il suo limite FPS sull'obiettivo mentre Auto-TDP è attivo. Disattivandola si ripristina il limite precedente.",
+  "tdp.auto.steam_fps_cap.hint": "Applica l'obiettivo come limite FPS nel profilo Steam. Disattivandola viene ripristinato.",
   "tdp.auto.initial.label": "TDP iniziale",
   "tdp.auto.initial.label.level": "Livello iniziale",
   "tdp.auto.range.title": "Intervallo automatico",

@@ -185,13 +185,23 @@ export const AutoTdpCard: FC<Props> = ({
               />
             </div>
 
-            <ToggleField
-              label={t("tdp.auto.steam_fps_cap.label")}
-              description={t("tdp.auto.steam_fps_cap.hint")}
-              checked={config.steam_fps_cap}
-              onChange={onSteamFpsCap}
-              bottomSeparator="none"
-            />
+            <div style={{ minWidth: 0, marginTop: theme.space.xs }}>
+              <ToggleField
+                label={(
+                  <span style={{ fontSize: theme.font.body, fontWeight: 600 }}>
+                    {t("tdp.auto.steam_fps_cap.label")}
+                  </span>
+                )}
+                description={(
+                  <span style={{ fontSize: theme.font.caption, lineHeight: 1.35 }}>
+                    {t("tdp.auto.steam_fps_cap.hint")}
+                  </span>
+                )}
+                checked={config.steam_fps_cap}
+                onChange={onSteamFpsCap}
+                bottomSeparator="none"
+              />
+            </div>
 
             <div style={{
               minWidth: 0,
