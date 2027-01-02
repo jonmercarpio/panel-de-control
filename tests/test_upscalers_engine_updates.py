@@ -14,6 +14,9 @@ from upscalers import engine_updates, lsfg
 from upscalers.service import UpscalerService
 
 
+MANIFEST = b'{"layer": {"library_path": "../../../lib/liblsfg-vk-layer.so"}}'
+
+
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     monkeypatch.setattr(engine_updates, 'fetch', Mock(side_effect=OSError('offline')))
@@ -65,7 +68,7 @@ def service(tmp_path):
     for name in lsfg.LAYER_FILES:
         path = old / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b'old layer')
+        path.write_bytes(MANIFEST if name.endswith('.json') else b'old layer')
     result.lsfg.install(old, 'lsfg-vk-2.0.0')
     result.lsfg.set_game('42', 'Game', {'multiplier': 3})
     return result
@@ -74,7 +77,7 @@ def service(tmp_path):
 def snapshot(service):
     engine = service.lsfg
     return {path: path.read_bytes() for path in [engine.manifest_path, engine.config_path,
-            *(engine.local / name for name in lsfg.LAYER_FILES)]}
+            *(engine.local / name for name in lsfg.INSTALLED.values())]}
 
 
 def candidate(monkeypatch):
@@ -87,7 +90,7 @@ def archive():
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode='w:xz') as handle:
         for name in lsfg.LAYER_FILES:
-            content = b'new ' + name.encode()
+            content = MANIFEST if name.endswith('.json') else b'new ' + name.encode()
             info = tarfile.TarInfo(name)
             info.size = len(content)
             handle.addfile(info, io.BytesIO(content))
@@ -224,7 +227,7 @@ def test_idle_guard_defers_on_lsfg_launch_environment(service):
 
 def test_idle_guard_ignores_compositor_mapping_the_implicit_lsfg_layer(service):
     proc_file(service, 'comm', b'gamescope-wl\n')
-    proc_file(service, 'maps', f'7f00 r-xp 0 0:0 1 {service.lsfg.local / lsfg.LAYER_FILES[0]}\n'.encode())
+    proc_file(service, 'maps', f'7f00 r-xp 0 0:0 1 {service.lsfg.local / lsfg.INSTALLED[lsfg.LAYER_FILES[0]]}\n'.encode())
     service._ensure_engine_idle('lsfg')
 
 
@@ -337,7 +340,8 @@ def test_mako5_check_reports_pinned_version_and_asks_github_again(service, monke
 
 
 def test_mako5_at_pinned_version_still_fails_when_github_is_limited(service, monkeypatch):
-    mako5_service(service, monkeypatch, installed='5.5.0')
+    from upscalers import mako
+    mako5_service(service, monkeypatch, installed=mako.VERSION5)
     result = service.refresh_engine('mako5', True)
     assert result['state'] == 'failed' and result['code'] == 'engine_network'
     engine_updates.prepare.assert_not_called()

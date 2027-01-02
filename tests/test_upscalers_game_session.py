@@ -46,6 +46,20 @@ def setup_function():
     cancelled.clear()
 
 
+def test_relaunch_does_not_inherit_the_previous_frame_generator():
+    clock, records = Clock(), []
+    clock.now = 100
+    sessions = tracker(clock, records, injections=lambda _: {"mako": {"fg": True}},
+                       runtime=lambda _: {"observed": False, "last_run": {
+                           "role": "frame-generation", "writer_lock": "released",
+                           "updated_unix_ms": 190000, "active": True, "error": False}})
+    for _ in range(2):
+        sessions.transition(None, "42", launch=True)
+        clock.now += 100
+        sessions.transition("42", None)
+    assert list(map(game_session.runtime_signal, records)) == ["mako_active", "mako_unobserved"]
+
+
 SESSIONS = [(596079.9, 597101.6, 'vanilla'), (597298.5, 597351.0, 'optiscaler+mako'),
                  (597381.2, 597405.6, 'vanilla'), (597435.7, 597512.3, 'vanilla')]
 
@@ -323,7 +337,7 @@ def test_lsfg_log_window_is_captured_at_transitions_even_when_record_is_queued()
     cursors, queued, records = iter([1, 2, 3, 4]), [], []
     sessions = GameSessions(injections=lambda a: {}, runtime=lambda a: {}, probe=lambda a: {}, emit=records.append,
                             submit=queued.append, submit_later=lambda d, j: None,
-                            log_cursor=lambda: next(cursors),
+                            log_cursor=lambda live: next(cursors),
                             log_window=lambda a, start, end: {'appid': a, 'start': start, 'end': end})
     sessions.transition(None, '1551360', launch=True)
     sessions.transition('1551360', None)
@@ -333,6 +347,29 @@ def test_lsfg_log_window_is_captured_at_transitions_even_when_record_is_queued()
         job()
     assert [record['lsfg_log'] for record in records] == [
         {'appid': '1551360', 'start': 1, 'end': 2}, {'appid': '1551360', 'start': 3, 'end': 4}]
+
+
+def test_a_shortcut_is_looked_up_under_the_appid_steam_runs_it_with():
+    records, asked = [], []
+    sessions = GameSessions(injections=lambda a: {}, runtime=lambda a: {}, emit=records.append, submit=lambda job: job(),
+                            probe=lambda a: asked.append(a) or {"reaper": True, "processes": 2, "names": ["heroic"]},
+                            submit_later=later, resolve=lambda a: "3776406476",
+                            log_cursor=lambda live: asked.append(live) or 1, log_window=lambda live, start, end: {"appid": live})
+    sessions.transition(None, "ns:control", launch=True)
+    sessions.transition("ns:control", None)
+    assert set(asked) == {"3776406476"}
+    assert records[0]["appid"] == "ns:control" and records[0]["lsfg_log"] == {"appid": "3776406476"}
+    assert records[0]["process"] == [{"at": "finish", "reaper": True, "processes": 2, "names": [], "shortcut_names": ["heroic"]}]
+
+
+def test_a_shortcut_running_before_the_service_is_ready_is_found_later():
+    records, ready = [], []
+    sessions = GameSessions(injections=lambda a: {}, runtime=lambda a: {}, emit=records.append, submit=lambda job: job(),
+                            probe=lambda a: {"appid": a}, submit_later=later, resolve=lambda a: "3776406476" if ready else a)
+    sessions.transition(None, "ns:control")
+    ready.append(True)
+    sessions.transition("ns:control", None)
+    assert records[0]["process"] == [{"at": "finish", "appid": "3776406476"}]
 
 
 def test_the_last_process_sample_before_the_game_ends_is_kept():
@@ -359,6 +396,36 @@ def test_the_last_process_sample_before_the_game_ends_is_kept():
     assert len(records) == 1 and pending == []
 
 
+def test_tested_proton_requires_both_game_and_runtime_build(tmp_path):
+    from dataclasses import replace
+
+    from upscalers import games, proton_runtime
+
+    root = tmp_path / '.local/share/Steam/steamapps/common/Proton - Experimental'
+    root.mkdir(parents=True)
+    (root / 'proton').touch()
+    game = games.Installed('1174180', 'RDR2', root.parent / 'RDR2', 4, build_id='13773296')
+    assert not proton_runtime.tested(str(tmp_path), game)['available']
+    (root / 'version').write_text('1796831738 experimental-11.0-20261209-x86_64\n')
+    assert proton_runtime.tested(str(tmp_path), game)['available']
+    assert proton_runtime.tested(str(tmp_path), replace(game, shortcut=True)) is None
+    assert proton_runtime.tested(str(tmp_path), replace(game, build_id='1')) is None
+    (root / 'version').write_text('1796831738 experimental-11.0-20261210-x86_64\n')
+    assert not proton_runtime.tested(str(tmp_path), game)['available']
+
+
+def test_real_proton_build_is_taken_from_the_game_tree_without_launch_arguments(tmp_path):
+    root = tmp_path / 'steamapps/common/Proton - Experimental'
+    root.mkdir(parents=True)
+    (root / 'version').write_text('1796831738 experimental-11.0-20261209-x86_64\n')
+    argv = ('reaper', 'SteamLaunch', 'AppId=1174180', '--', str(root / 'proton'), 'waitforexitandrun', 'private')
+    table = {10: gfc.Process(10, 1, 1000, 'reaper', 'S', 10, argv)}
+    sample = game_session.process_summary(table, '1174180', gfc.game_tree)
+    assert sample['proton'] == {'tool': 'Proton - Experimental', 'build': 'experimental-11.0-20261209-x86_64'}
+    assert 'private' not in str(sample) and str(tmp_path) not in str(sample)
+    assert 'proton' not in game_session.process_summary(table, '582010', gfc.game_tree)
+
+
 def test_the_game_executable_is_named_even_behind_the_launcher_browser_threads():
     def process(pid, ppid, name, argv=()):
         return gfc.Process(pid=pid, ppid=ppid, uid=1000, name=name, state='S', start=pid, argv=tuple(argv))
@@ -371,3 +438,12 @@ def test_the_game_executable_is_named_even_behind_the_launcher_browser_threads()
     assert 'rdr2.exe' in summary['names']
     assert not any(name.startswith(('cr', 'network.cr')) for name in summary['names'])
     assert summary['processes'] == len(names) + 1
+
+
+def test_lossless_next_to_mako_scaling_is_judged_by_its_own_log():
+    record = {"ended_by": "game_stopped", "injections": {"lossless": {"multiplier": 2}, "mako": {"spatial": True, "fg": False}},
+              "mako_runtime": {"observed": False, "last_run": {"role": "frame-generation", "active": False, "this_session": True}},
+              "lsfg_log": {"status": "no_new_lines", "profile_selected": False}}
+    assert game_session.runtime_signal(record) == "lsfg_profile_unseen"
+    record["lsfg_log"] = {"status": "observed", "profile_selected": True}
+    assert game_session.runtime_signal(record) == "lsfg_profile_seen"

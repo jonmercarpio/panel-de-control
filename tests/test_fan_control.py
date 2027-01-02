@@ -325,6 +325,40 @@ class TestAsusFanCurveBackendSetAuto:
         assert _r(d, "pwm1_enable") == "2"
         assert _r(d, "pwm2_enable") == "2"
 
+    def test_auto_is_not_rewritten_once_released(self, tmp_path, monkeypatch):
+        import fans.control as control
+
+        _make_asus_chip(str(tmp_path))
+        b = AsusFanCurveBackend(root=str(tmp_path))
+        real, writes = control._write, []
+        monkeypatch.setattr(
+            control, "_write",
+            lambda path, value: writes.append(os.path.basename(path)) or real(path, value),
+        )
+        assert b.set_auto(None)["ok"] is True
+        assert writes == ["pwm1_enable", "pwm2_enable"]
+        assert b.consume_power_limits_reset() is not None
+        writes.clear()
+        assert b.set_auto(None)["ok"] is True
+        assert writes == []
+        assert b.consume_power_limits_reset() is None
+
+    def test_half_written_curve_is_released_even_if_the_driver_reads_auto(self, tmp_path, monkeypatch):
+        import fans.control as control
+
+        _make_asus_chip(str(tmp_path))
+        b = AsusFanCurveBackend(root=str(tmp_path))
+        b.set_auto(None)
+        b.consume_power_limits_reset()
+        real = control._write
+        monkeypatch.setattr(
+            control, "_write",
+            lambda path, value: not path.endswith("point3_pwm") and real(path, value),
+        )
+        assert b.set_curve("cpu", [(i * 10, i * 25) for i in range(8)])["ok"] is False
+        b.set_auto(None)
+        assert b.consume_power_limits_reset() is not None
+
     def test_restore_auto_is_alias_of_set_auto_none(self, tmp_path):
         d = _make_asus_chip(str(tmp_path))
         b = AsusFanCurveBackend(root=str(tmp_path))
@@ -446,3 +480,26 @@ class TestApplyCurveAll:
 
     def test_null_backend_returns_ok_false(self):
         assert NullFanBackend().apply_curve_all([[40, 0]])["ok"] is False
+
+
+def test_asus_flat_start_reaches_below_the_first_temperature(tmp_path):
+    """The firmware idles below the first point: a curve at 100 % everywhere ran at 2900 RPM at 37 °C."""
+    chip = _make_asus_chip(str(tmp_path))
+    backend = AsusFanCurveBackend(str(tmp_path))
+
+    backend.apply_curve_all([[32, 255], [43, 255], [51, 255], [60, 255], [74, 255], [100, 255], [100, 255], [100, 255]])
+    assert (_r(chip, "pwm1_auto_point1_temp"), _r(chip, "pwm1_auto_point2_temp")) == ("20", "43")
+
+    backend.apply_curve_all([[40, 45], [45, 75], [50, 105], [60, 145], [70, 185], [80, 220], [85, 245], [90, 255]])
+    assert _r(chip, "pwm1_auto_point1_temp") == "40"
+
+
+def test_asus_quiet_flat_start_still_rests_when_cold(tmp_path):
+    chip = _make_asus_chip(str(tmp_path))
+    backend = AsusFanCurveBackend(str(tmp_path))
+    rest = [[60, 145], [70, 185], [80, 220], [85, 245], [90, 255], [95, 255]]
+
+    backend.apply_curve_all([[40, 127], [50, 127], *rest])
+    assert _r(chip, "pwm1_auto_point1_temp") == "40"
+    backend.apply_curve_all([[40, 128], [50, 128], *rest])
+    assert _r(chip, "pwm1_auto_point1_temp") == "20"

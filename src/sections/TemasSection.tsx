@@ -36,23 +36,35 @@ export function TemasSection() {
 
 function ThemeCards({ controller, cards }: { controller: ThemesController; cards: readonly ThemeCardModel[] }) {
   if (cards.length === 0) return null;
+  const inUse = cards.filter((card) => card.active);
+  const rest = cards.filter((card) => !card.active);
+  const item = (card: ThemeCardModel) => (
+    <ThemeCard
+      key={card.id}
+      card={card}
+      operation={controller.operation}
+      onOpen={() => openThemeDetailsModal(card.id, () => void controller.refresh())}
+    />
+  );
+  // One flat keyed list: a card that changes group keeps its node, and with it the controller's focus.
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: theme.space.sm }}>
-      {cards.map((card) => (
-        <ThemeCard
-          key={card.id}
-          card={card}
-          operation={controller.operation}
-          onOpen={() => openThemeDetailsModal(card.id, () => void controller.refresh())}
-        />
-      ))}
+      {[
+        ...inUse.map(item),
+        inUse.length > 0 && rest.length > 0
+          ? <div key="divider" role="separator" style={{ height: 1, margin: `${theme.space.xs}px 0`, background: theme.color.hairline }} />
+          : null,
+        ...rest.map(item),
+      ]}
     </div>
   );
 }
 
-function OperationError({ controller }: { controller: ThemesController }) {
+function OperationError({ controller, cards }: { controller: ThemesController; cards: readonly ThemeCardModel[] }) {
   const { t } = useI18n();
   if (!controller.error) return null;
+  const failed = (card: ThemeCardModel) => card.id === controller.errorThemeId;
+  if (!controller.recoveryBlocked && controller.cards.some(failed) && !cards.some(failed)) return null;
   return (
     <div role="alert" style={{ ...theme.card, padding: theme.space.md, color: theme.color.warn }}>
       {t(controller.recoveryBlocked ? "themes.recovery.blocked" : "themes.operation.failed")}
@@ -70,7 +82,7 @@ function KeyboardThemes({ controller, cards }: { controller: ThemesController; c
   if (cards.length === 0) return <ComingSoonCard image={keyboardsPreview} keyPrefix="themes.keyboards" />;
   return (
     <>
-      <OperationError controller={controller} />
+      <OperationError controller={controller} cards={cards} />
       <ThemeCards controller={controller} cards={cards} />
     </>
   );
@@ -154,7 +166,7 @@ function SystemThemes({ controller, cards }: { controller: ThemesController; car
       </div>
     ) : null}
 
-    <OperationError controller={controller} />
+    <OperationError controller={controller} cards={cards} />
 
     <ThemeCards controller={controller} cards={cards} />
 

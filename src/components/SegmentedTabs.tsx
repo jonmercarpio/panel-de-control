@@ -2,11 +2,13 @@ import { Focusable } from "@decky/ui";
 
 import { theme } from "../theme";
 
-export function SegmentedTabs<T extends string>({ label, tabs, value, onChange }: {
+export function SegmentedTabs<T extends string>({ label, tabs, value, onChange, large = false }: {
   label: string;
-  tabs: readonly { value: T; label: string }[];
+  tabs: readonly { value: T; label: string; detail?: string }[];
   value: T;
   onChange: (value: T) => void;
+  /** Body size, for full-screen views. */
+  large?: boolean;
 }) {
   return (
     <Focusable
@@ -18,7 +20,7 @@ export function SegmentedTabs<T extends string>({ label, tabs, value, onChange }
         gridTemplateColumns: `repeat(${tabs.length}, 1fr)`,
         gap: 3,
         padding: 3,
-        borderRadius: theme.radius.sm,
+        borderRadius: theme.shape.track(3),
         background: "rgba(255,255,255,0.05)",
       }}
     >
@@ -32,10 +34,10 @@ export function SegmentedTabs<T extends string>({ label, tabs, value, onChange }
             onActivate={() => onChange(tab.value)}
             onClick={() => onChange(tab.value)}
             style={{
-              fontSize: theme.font.caption,
+              fontSize: large ? theme.font.body : theme.font.caption,
               textAlign: "center",
               padding: "7px 2px",
-              borderRadius: 6,
+              borderRadius: theme.shape.control,
               lineHeight: 1.2,
               cursor: "pointer",
               color: active ? theme.color.textPrimary : theme.color.textMuted,
@@ -45,6 +47,7 @@ export function SegmentedTabs<T extends string>({ label, tabs, value, onChange }
             }}
           >
             {tab.label}
+            {tab.detail ? <span style={{ marginLeft: 6, fontSize: theme.font.caption, opacity: 0.8 }}>{tab.detail}</span> : null}
           </Focusable>
         );
       })}

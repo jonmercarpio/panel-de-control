@@ -53,6 +53,45 @@ public sealed class ThemesController : IThemesController
                     }
 
                     return await ReadbackAsync(cancellationToken).ConfigureAwait(false);
+                case ThemesOperation.SetChannel:
+                    Channels.Choose(request.CatalogId!, request.Value!);
+                    return Response(engine.Status);
+                case ThemesOperation.CheckAccess:
+                {
+                    var access = await Channels.AccessAsync(request.CatalogId!, cancellationToken).ConfigureAwait(false);
+                    CompanionLog.Write("connect.access", access);
+                    service.TurnOffHeld();
+                    return Response(engine.Status, response => response.Access = access);
+                }
+                case ThemesOperation.StartLink:
+                {
+                    var link = await Channels.StartLinkAsync(cancellationToken).ConfigureAwait(false);
+                    CompanionLog.Write("connect.link", "code shown");
+                    return Response(engine.Status, response => response.Link = new ThemesLink
+                    {
+                        UserCode = link.UserCode,
+                        Qr = QrCode.Rows(link.Url),
+                        ExpiresIn = link.ExpiresIn,
+                        Interval = link.Interval,
+                    });
+                }
+                case ThemesOperation.CheckLink:
+                {
+                    var approved = await Channels.FinishLinkAsync(cancellationToken).ConfigureAwait(false);
+                    if (approved)
+                    {
+                        CompanionLog.Write("connect.link", "approved");
+                    }
+
+                    return Response(engine.Status, response => response.LinkApproved = approved);
+                }
+                case ThemesOperation.CancelLink:
+                    Channels.CancelLink();
+                    return Response(engine.Status);
+                case ThemesOperation.Unlink:
+                    await service.UnlinkAsync(cancellationToken).ConfigureAwait(false);
+                    CompanionLog.Write("connect.unlink", "done");
+                    return Response(engine.Status);
                 case ThemesOperation.SetEnabled:
                     service.SetEnabled(request.Name!, request.Enabled!.Value);
                     return await ReadbackAsync(cancellationToken).ConfigureAwait(false);
@@ -67,10 +106,11 @@ public sealed class ThemesController : IThemesController
                     return await ReadbackAsync(cancellationToken).ConfigureAwait(false);
                 case ThemesOperation.SteamHome:
                     gameBarButton.Forget();
-                    CompanionLog.Write("themes.steam_home", await GameHomeAsync(cancellationToken).ConfigureAwait(false));
+                    CompanionLog.Write("themes.steam_home", await GameHomeAsync(explicitHome: true, cancellationToken).ConfigureAwait(false));
                     return Response(engine.Status);
                 case ThemesOperation.GameBarShown:
                 {
+                    focus.GameBarOpen = true;
                     var before = focus.ForegroundBeforeGameBar();
                     var answer = await engine.GameBarShownAsync(before == ForegroundKind.Steam, cancellationToken).ConfigureAwait(false);
                     gameBarButton.Shown(answer);
@@ -79,11 +119,16 @@ public sealed class ThemesController : IThemesController
                 }
                 case ThemesOperation.GameBarHidden:
                 {
+                    focus.GameBarOpen = false;
                     var shownFor = request.ShownMilliseconds!.Value;
-                    var home = gameBarButton.Hidden(TimeSpan.FromMilliseconds(shownFor), engine.Status.Host.GameRunning);
-                    CompanionLog.Write(
-                        "themes.game_bar_hidden",
-                        home ? $"{shownFor}ms {await GameHomeAsync(cancellationToken).ConfigureAwait(false)}" : $"{shownFor}ms");
+                    var action = gameBarButton.Hidden(TimeSpan.FromMilliseconds(shownFor), engine.Status.Host.GameRunning);
+                    var answer = action switch
+                    {
+                        GameBarAction.Game => await GameHomeAsync(explicitHome: false, cancellationToken).ConfigureAwait(false),
+                        GameBarAction.SteamMenu => await engine.SteamMenuAsync(cancellationToken).ConfigureAwait(false),
+                        _ => null,
+                    };
+                    CompanionLog.Write("themes.game_bar_hidden", answer is null ? $"{shownFor}ms" : $"{shownFor}ms {answer}");
                     return Response(engine.Status);
                 }
                 case ThemesOperation.RestartSteam:
@@ -102,6 +147,13 @@ public sealed class ThemesController : IThemesController
             CompanionLog.Write($"themes.{request.Operation}", exception);
             return Response(engine.Status, ThemesResponseStatus.Rejected, exception.Code);
         }
+        catch (ConnectException exception)
+        {
+            CompanionLog.Write($"connect.{request.Operation}", $"{exception.Code} reference={exception.Reference ?? "none"}");
+            var response = Response(engine.Status, ThemesResponseStatus.Rejected, exception.Code);
+            response.RetryAfter = exception.RetryAfter;
+            return response;
+        }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             CompanionLog.Write($"themes.{request.Operation}", exception);
@@ -117,9 +169,9 @@ public sealed class ThemesController : IThemesController
 
     // The window order and focus take up to a couple of seconds: they run apart so the pipe stays free for Game Bar's
     // next opening or closing.
-    private async Task<string> GameHomeAsync(CancellationToken cancellationToken)
+    private async Task<string> GameHomeAsync(bool explicitHome, CancellationToken cancellationToken)
     {
-        var answer = await engine.GameHomeAsync(cancellationToken).ConfigureAwait(false);
+        var answer = await engine.GameHomeAsync(explicitHome, cancellationToken).ConfigureAwait(false);
         if (answer == "game_home")
         {
             _ = Task.Run(() => focus.RaiseBigPictureAsync(CancellationToken.None), CancellationToken.None).ContinueWith(
@@ -139,12 +191,24 @@ public sealed class ThemesController : IThemesController
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return Response(engine.Status);
+            var response = Response(engine.Status);
+            response.ReadbackTimedOut = true;
+            return response;
         }
     }
 
     private ThemesResponse Response(ThemeEngineStatus status, ThemesResponseStatus result = ThemesResponseStatus.Ok, string? errorCode = null) =>
-        ThemesResponseBuilder.Build(service.Catalog, service.Library(), service.Settings(), status, result, errorCode);
+        ThemesResponseBuilder.Build(service.Catalog, service.Library(), service.Settings(), status, result, errorCode, service.Channels);
+
+    private ThemesResponse Response(ThemeEngineStatus status, Action<ThemesResponse> complete)
+    {
+        var response = Response(status);
+        complete(response);
+        return response;
+    }
+
+    private ThemeChannelService Channels =>
+        service.Channels ?? throw new ThemeInstallException("unsupported_operation", "Channels are not available");
 
     private static CancellationTokenSource Timeout(CancellationToken cancellationToken, TimeSpan timeout)
     {
@@ -159,6 +223,8 @@ public sealed class ThemesController : IThemesController
 /// </summary>
 public sealed class ThemesPipeServer
 {
+    internal ProductAnalytics? Analytics { get; init; }
+
     public const string PackagedPipeName = @"LOCAL\PanelDeControl.Themes";
 
     private readonly string pipeName;
@@ -212,20 +278,43 @@ public sealed class ThemesPipeServer
                 return;
             }
 
+            ThemesRequest? request = null;
             ThemesResponse response;
             try
             {
-                var request = ThemesWireCodec.DeserializeRequest(payload);
-                response = await controller.HandleAsync(request, cancellationToken).ConfigureAwait(false);
+                request = ThemesWireCodec.DeserializeRequest(payload);
+                if (request.ReadUsageAnalytics || request.UsageAnalytics.HasValue)
+                {
+                    if (request.UsageAnalytics is bool enabled)
+                    {
+                        Analytics?.SetEnabled(enabled);
+                    }
+                    response = new ThemesResponse { PendingUsageAnalytics = Analytics?.PendingPreference };
+                    if (response.PendingUsageAnalytics.HasValue)
+                    {
+                        response.Status = ThemesResponseStatus.Rejected;
+                        response.ErrorCode = "analytics_preference_write_failed";
+                    }
+                }
+                else
+                {
+                    response = await controller.HandleAsync(request, cancellationToken).ConfigureAwait(false);
+                }
+                response.UsageAnalytics = Analytics?.Enabled;
             }
             catch (Exception exception) when (exception is InvalidDataException or ArgumentException or System.Runtime.Serialization.SerializationException)
             {
+                request = null;
                 response = new ThemesResponse { Status = ThemesResponseStatus.Rejected, ErrorCode = "invalid_themes_request" };
             }
 
             try
             {
                 await writer.WriteLineAsync(ThemesWireCodec.SerializeResponse(response)).ConfigureAwait(false);
+                if (request is not null && request.UsageAnalytics is null)
+                {
+                    Analytics?.Observe(request, response);
+                }
             }
             catch (IOException)
             {

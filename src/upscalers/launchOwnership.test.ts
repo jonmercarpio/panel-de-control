@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { planLaunchOverlay } from "./launchOwnership";
 
 describe("launch ownership", () => {
+  it("removes only its own shader variables when Mako effects are switched off", () => {
+    const wrapper = "/home/deck/.local/share/panel-de-control/mako/5/bin/mako-launch";
+    const base = { MAKO_CONFIG: "/home/deck/.config/panel-de-control/mako/7/conf.toml", MAKO_PROFILE: "pdc-7" };
+    const enabled = planLaunchOverlay("CUSTOM=1 %command%", { env: { ...base, ENABLE_VKBASALT: "1",
+      VKBASALT_CONFIG_FILE: "/home/deck/.config/panel-de-control/mako/7/vkBasalt.conf", VKBASALT_CONFIG_RELOAD: "1" }, wrappers: [wrapper] })!;
+    const disabled = planLaunchOverlay(enabled.value, { env: base, wrappers: [wrapper] }, enabled.receipt)!;
+    expect(disabled.value).toContain("CUSTOM=1");
+    expect(disabled.value).toContain("MAKO_PROFILE=pdc-7");
+    expect(disabled.value).not.toContain("VKBASALT");
+    expect(planLaunchOverlay(disabled.value, {}, disabled.receipt)?.value).toBe("CUSTOM=1 %command%");
+  });
   it("keeps a custom profile and Mako wrapper arguments on apply and removal", () => {
     const input = 'LSFGVK_PROFILE="my profile" ~/.local/bin/mako-launch --preset quality %command% -dx12';
     const next = planLaunchOverlay(input, { env: { LSFGVK_PROFILE: "pdc-123" }, wrappers: ["~/.local/bin/mako-run"] })!;
@@ -64,7 +75,7 @@ describe("launch ownership", () => {
   it("rejects ambiguous input and invalid desired tokens without changing its receipt", () => {
     const previous = planLaunchOverlay("", { env: { LSFGVK_PROFILE: "pdc-123" } })!.receipt;
     const saved = structuredClone(previous);
-    for (const input of ['sh -c "%command%"', "X=1 X=2 %command%", "%command% | tee out", 'X="unterminated %command%']) {
+    for (const input of ['sh -c "%command%"', "%command% | tee out", 'X="unterminated %command%']) {
       expect(planLaunchOverlay(input, {}, previous)).toBeNull();
     }
     expect(planLaunchOverlay("%command%", { env: { X: "1; touch nope" } }, previous)).toBeNull();

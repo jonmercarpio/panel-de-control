@@ -105,6 +105,7 @@ def test_new_experimental_profiles_require_exact_dmi(tmp_path):
         assert _detect_dmi(root, product, vendor, board).key == key
 
 
+@pytest.mark.report(2011, 2019)
 def test_verified_family_variants_do_not_depend_on_unstable_dmi_fields(tmp_path):
     fixtures = (
         ("Default string", "ZOTAC", "G0A1W", "zotac_gaming_zone"),
@@ -113,6 +114,8 @@ def test_verified_family_variants_do_not_depend_on_unstable_dmi_fields(tmp_path)
         ("ONEXPLAYER F1 EVA-02", "ONE-NETBOOK", "Default string", "onexplayer_f1"),
         ("ONEXPLAYER F1 OLED", "ONE-NETBOOK", "Default string", "onexplayer_f1"),
         ("G1617-02-L", "GPD", "Default string", "gpd_win_mini_2025"),
+        ("G1638-01", "GPD", "G1638-01", "gpd_win_max_3"),
+        ("G1618-04", "GPD", "G1618-04", "gpd_win_4"),
     )
     for index, (product, vendor, board, key) in enumerate(fixtures):
         root = tmp_path / f"variant-{index}"
@@ -127,6 +130,7 @@ def test_new_profiles_reject_wrong_vendor_board_and_nearby_products(tmp_path):
         ("AYANEO 3 Pro", "AYANEO", "AYANEO 3"),
         ("Fremont", "OTHER", "Fremont"),
         ("G1617-02-L", "OTHER", "G1617-02-L"),
+        ("G1638-01", "OTHER", "G1638-01"),
     )
     for index, (product, vendor, board) in enumerate(fixtures):
         root = tmp_path / str(index)
@@ -245,9 +249,27 @@ def test_rog_xbox_ally_z2a_is_recognised_and_capped():
     assert prof.tdp_presets == (10, 15, 17, 20)
 
 
+def test_rog_xbox_ally_x20_is_recognised_with_oled_hdr_120hz():
+    prof = detect(product_name="ROG XBOX Ally X RC74XA RC74XA")
+    assert prof.key == "rog_xbox_ally_x20"
+    assert prof.display_name == "ROG Xbox Ally X20"
+    assert prof.chip == "AMD Ryzen AI Z2 Extreme"
+    assert prof.experimental is False
+    assert prof.vendor == "amd"
+    assert prof.panel == "oled"
+    assert prof.hdr is True
+    assert prof.display_refresh_hz == 120
+    assert prof.tdp_min == 7
+    assert prof.tdp_default == 17
+    assert prof.tdp_max == 25
+    assert prof.tdp_max_charger == 35
+    assert prof.tdp_presets == (13, 17, 25, 30)
+
+
 def test_rog_xbox_ally_z2a_is_not_the_x():
     assert detect(product_name="ROG Xbox Ally RC73YA_RC73YA").key == "rog_xbox_ally"
     assert detect(product_name="ROG Xbox Ally X RC73XA").key == "rog_xbox_ally_x"
+    assert detect(product_name="ROG XBOX Ally X RC74XA RC74XA").key == "rog_xbox_ally_x20"
 
 
 def test_onexplayer_f1pro_is_recognised_experimental():
@@ -475,7 +497,7 @@ def test_onexplayer_3_is_recognised_as_intel(tmp_path):
     assert profile.experimental is True
     assert (profile.tdp_min, profile.tdp_default, profile.tdp_max,
             profile.tdp_max_charger) == (8, 20, 35, 35)
-    assert profile.experimental_tdp_max_ac == 45
+    assert profile.experimental_tdp_max_ac == 40
     assert profile.panel == "oled"
     assert profile.hdr is True
     assert profile.display_refresh_hz == 144
@@ -593,3 +615,16 @@ def test_reports_say_where_the_gpu_generation_came_from(tmp_path):
         "generation": "rdna3", "source": "name", "pci": [{"card": "card0", "vendor": "0x1002", "device": "0x15c8"}]}
     assert gpu_facts("amd", "AMD Custom APU 1234", str(tmp_path))["source"] == "pci"
     assert gpu_facts("amd", "AMD Custom APU 1234", str(tmp_path / "none")) == {"generation": "unknown", "source": "unknown", "pci": []}
+
+
+@pytest.mark.parametrize("vendor, product, key", (
+    ("Acer", "Predator PA08-I51", "acer_predator_atlas_8"),
+    ("Acer", "Predator PH315-53", "generic"),
+))
+def test_predator_atlas_8_is_recognised_by_its_exact_model(tmp_path, vendor, product, key):
+    dmi = tmp_path / "sys/class/dmi/id"
+    dmi.mkdir(parents=True)
+    (dmi / "sys_vendor").write_text(f"{vendor}\n")
+    (dmi / "product_name").write_text(f"{product}\n")
+    (dmi / "chassis_type").write_text("10\n")
+    assert detect(root=str(tmp_path)).key == key

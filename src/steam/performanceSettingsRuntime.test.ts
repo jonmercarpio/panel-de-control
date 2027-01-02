@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ runtime: vi.fn() }));
+const mocks = vi.hoisted(() => ({ runtime: vi.fn(), exports: [] as unknown[] }));
+vi.mock("@decky/ui", () => ({ findModuleExport: (matches: (value: unknown) => boolean) => mocks.exports.find(matches) }));
 vi.mock("./performanceRuntime", () => ({ currentSteamRuntime: mocks.runtime, resolveSteamPerformanceStore: () => null }));
 vi.mock("../tdp/runningGame", () => ({ readRunningGame: () => null }));
 import { createPerformanceSettingsDeps } from "./performanceSettingsRuntime";
@@ -41,6 +42,33 @@ async function flush() { for (let i = 0; i < 12; i++) await Promise.resolve(); }
 afterEach(() => vi.useRealTimers());
 
 describe("performance settings capability hydration", () => {
+  it("reads what SteamOS supports in clients built without webpack", () => {
+    mocks.runtime.mockReturnValue(null);
+    const cache = new Map([["SteamOSService/State/Manager", { is_tdp_limit_available: true, tdp_limit_min: 5, tdp_limit_max: 40 }]]);
+    mocks.exports = [null, { GetState: () => {} }, { getQueryCache: () => {}, getQueryData: (key: string[]) => cache.get(key.join("/")) }];
+    const deps = createPerformanceSettingsDeps();
+    expect(deps.steamOs()).toMatchObject({ is_tdp_limit_available: true, tdp_limit_max: 40 });
+    expect(deps.gamescope()).toBeNull();
+    cache.clear();
+    expect(deps.steamOs()).toMatchObject({ tdp_limit_max: 40 });
+  });
+  it("tells when Steam loads what the machine supports, and nothing else", () => {
+    mocks.runtime.mockReturnValue(null);
+    let emit: (event: unknown) => void = () => {};
+    const unsubscribe = vi.fn();
+    const loaded = vi.fn();
+    mocks.exports = [{ getQueryData: () => undefined, getQueryCache: () => ({ subscribe: (next: typeof emit) => { emit = next; return unsubscribe; } }) }];
+    vi.resetModules();
+    return import("./performanceSettingsRuntime").then(({ subscribeSteamOsState }) => {
+      const stop = subscribeSteamOsState(loaded);
+      emit({ type: "updated", query: { queryKey: ["GamescopeService", "State"] } });
+      emit({ type: "observerAdded", query: { queryKey: ["SteamOSService", "State", "Manager"] } });
+      expect(loaded).not.toHaveBeenCalled();
+      emit({ type: "updated", query: { queryKey: ["SteamOSService", "State", "Manager"] } });
+      expect(loaded).toHaveBeenCalledOnce();
+      expect(stop).toBe(unsubscribe);
+    });
+  });
   it("hydrates all capability queries without mounting native controls and deduplicates reads", async () => {
     const { deps, client, gamescopeRead, managerRead, displayRead } = fixture();
     expect(deps.gamescope()).toBeNull(); expect(deps.steamOs()).toBeNull(); expect(deps.display()).toBeNull();
@@ -53,6 +81,16 @@ describe("performance settings capability hydration", () => {
     expect(deps.gamescope()).toMatchObject({ is_app_refresh_rate_supported: true });
     expect(deps.steamOs()).toMatchObject({ is_vrs_available: true });
     expect(deps.display()).toMatchObject({ external: false, isVrrCapable: false });
+  });
+  it.each([
+    [undefined, undefined, null], [true, undefined, false], [undefined, true, true], [true, true, true], [false, false, true], [true, false, false],
+  ])("tells an external screen apart from either source (internal %s, flag %s)", (internal, flag, expected) => {
+    const { deps, cache } = fixture();
+    if (internal !== undefined) cache.set("CSystemDisplayManagerStore/State", { displays: [{ is_primary: true, is_internal: internal }] });
+    (window as unknown as { settingsStore: unknown }).settingsStore = {
+      GetClientSetting: (name: string) => [name === "bDisplayIsExternal" ? flag : undefined, () => undefined],
+    };
+    expect(deps.externalDisplay!()).toBe(expected);
   });
   it("preserves populated queries without requesting a capability again", async () => {
     const { deps, cache, client } = fixture();

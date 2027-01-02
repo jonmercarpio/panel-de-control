@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   parse,
   serialize,
+  launchShape,
+  shortcutLaunch,
   getEnv,
   setEnv,
   hasWrapper,
@@ -10,6 +12,8 @@ import {
   hasArg,
   addArg,
   removeArg,
+  SKSE_WRAPPER,
+  unreadableCause,
 } from "./compose";
 
 describe("parse", () => {
@@ -49,6 +53,47 @@ describe("parse", () => {
     expect(p.malformed).toBe(true);
   });
 
+  it.each([
+    '"/roms/ps3/Ratchet & Clank.iso"',
+    "-g '/roms/ps2/Tom & Jerry; War.iso'",
+    '%command% -L "Z:\\roms\\Rock & Roll (USA) <v2>.iso"',
+  ])("adds a wrapper around arguments whose quotes hold a shell symbol: %s", (launch) => {
+    const args = launch.replace("%command% ", "");
+    expect(serialize(addWrapper(parse(launch), "mako-run"))).toBe(`mako-run %command% ${args}`);
+  });
+
+  it.each([
+    "/roms/Ratchet & Clank.iso",
+    '"/roms/$(id).iso"',
+    '"/roms/`id`.iso"',
+    '"/roms/$HOME.iso"',
+    '"/roms/a.iso" && rm x',
+    '"/roms/a"&"b.iso"',
+    'bash -c "one && two" %command%',
+    '%command% \\"a&b"c"',
+    "%command% 'Z:\\roms\\' & 'b''",
+  ])("still refuses arguments the shell would act on: %s", (launch) => {
+    expect(parse(launch).malformed).toBe(true);
+  });
+
+  it.each([
+    ['"/roms/open', "open_quote"],
+    ["%command%\n-x", "line_break"],
+    ["%command% %command%", "several_commands"],
+    ['sh -c "%command%"', "embedded_command"],
+    ["/roms/Ratchet & Clank.iso", "symbol_in_arguments"],
+    ["cd /x; %command%", "symbol_before_command"],
+    ["A=1 A=2 %command%", "repeated_variable"],
+  ])("names why %s cannot be edited", (launch, cause) => {
+    expect(unreadableCause(launch)).toBe(cause);
+  });
+
+  it("does not blame the Skyrim wrapper for another problem", () => {
+    const launch = `A=1 A=2 ${SKSE_WRAPPER} %command%`;
+    expect(parse(launch, "489830").malformed).toBe(false);
+    expect(unreadableCause(launch, "489830")).toBe("repeated_variable");
+  });
+
   it("treats shell line breaks as malformed", () => {
     expect(parse("echo prep\n%command%").malformed).toBe(true);
     expect(parse("%command%\r--second-command").malformed).toBe(true);
@@ -70,6 +115,20 @@ describe("serialize", () => {
     expect(serialize(parse("-novid"))).toBe("-novid");
   });
 
+  it("never leaves a shortcut starting with %command%", () => {
+    const heroic = 'run com.heroicgameslauncher.hgl --no-gui --no-sandbox "heroic://launch?appName=Calluna&runner=legendary"';
+    expect(shortcutLaunch(`%command% ${heroic}`)).toBe(heroic);
+    expect(shortcutLaunch("%command%")).toBe("");
+    expect(shortcutLaunch("%command% --path $HOME/x")).toBe("--path $HOME/x");
+    expect(shortcutLaunch("%command% epic:abc FOO=1")).toBe("epic:abc FOO=1");
+    for (const launch of [heroic, `A=1 %command% ${heroic}`, `mangohud %command% ${heroic}`, 'sh -c "%command%"']) {
+      expect(shortcutLaunch(launch)).toBe(launch);
+    }
+  });
+  it("tells how launch options are put together without their text", () => {
+    expect(["", '%command% run app "heroic://launch?appName=Calluna"', "run app", "TOKEN=x mangohud %command% -dx12", 'TOKEN="x'].map((launch) => launchShape(launch)))
+      .toEqual(["empty", "command_first env=0 wrappers=0 args=3", "no_command env=0 wrappers=0 args=2", "command env=1 wrappers=1 args=1", "open_quote"]);
+  });
   it("introduces %command% when an env is added to an args-only string", () => {
     let p = parse("-novid");
     p = setEnv(p, "DXVK_FRAME_RATE", "60");

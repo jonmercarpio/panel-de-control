@@ -34,6 +34,9 @@ _LEGACY_DOWN_GPU = 88
 _LEGACY_RECENT = 2
 _LEGACY_SLACK_HOLD = 6
 _LEGACY_DOWN_GAIN = 1 / 3.0
+_SAMPLE_FRAMES = 300
+_SAMPLE_READ_LAG_S = 2.5
+_FPS_TOLERANCE = 2.0
 
 
 def is_boosting(watts, pl1):
@@ -137,6 +140,11 @@ class AutoTdpController:
             else max(1.0, float(urgent_deficit_fps))
         )
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
+        self._sample_due_s = _SAMPLE_READ_LAG_S + _SAMPLE_FRAMES / max(
+            1.0, self.target_fps - _FPS_TOLERANCE
+        )
+        self._last_fresh_at = None
+        self._last_low_fps_at = None
 
         self._floor_w = self._initial_floor()
         self._last_good_w = self.setpoint
@@ -255,7 +263,7 @@ class AutoTdpController:
         )
 
     # -- control ---------------------------------------------------------------
-    def step(self, *, fps, signal_reason, gpu_busy=None):
+    def step(self, *, fps, signal_reason, gpu_busy=None, draw_w=None):
         previous = self.setpoint
         now = self._clock()
         gpu = self._gpu_value(gpu_busy)
@@ -276,6 +284,11 @@ class AutoTdpController:
             )
 
         self._recent_fps.append(self.fps)
+        self._last_fresh_at = now
+        if self.fps < self.target_fps - self._target_tolerance():
+            self._last_low_fps_at = now
+        else:
+            self._last_low_fps_at = None
 
         # Gameplay gate: only steer while the GPU is actually working, so an easy
         # scene (menu, loading) can't be mistaken for headroom.
@@ -366,6 +379,14 @@ class AutoTdpController:
 
         return self._raise(previous, self._propose(error, self.fps), now)
 
+    def awaiting_sample(self):
+        return bool(
+            self.state != "paused"
+            and self._last_fresh_at is not None
+            and self._last_low_fps_at is None
+            and self._clock() - self._last_fresh_at <= self._sample_due_s
+        )
+
     # -- lifecycle -------------------------------------------------------------
     def confirm_apply(self):
         self._pending_apply_from = None
@@ -397,6 +418,8 @@ class AutoTdpController:
         self._pending_apply_from = None
         self._deferred_retarget = False
         self._last_adjust_at = -math.inf
+        self._last_fresh_at = None
+        self._last_low_fps_at = None
         return self._result("paused", reason, previous)
 
     def retarget(self, target_fps, immediate=True):
@@ -405,6 +428,9 @@ class AutoTdpController:
         self.target_fps = max(1, int(target_fps))
         self._urgent_deficit_fps = max(8.0, self.target_fps * 0.10)
         self._plateau_gain_fps = max(0.5, self.target_fps * 0.01)
+        self._sample_due_s = _SAMPLE_READ_LAG_S + _SAMPLE_FRAMES / max(
+            1.0, self.target_fps - _FPS_TOLERANCE
+        )
         self._clear_raise()
         self._low_streak = 0
         self._stable_since = None

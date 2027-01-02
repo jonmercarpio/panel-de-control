@@ -1,6 +1,6 @@
 import { Focusable, NavEntryPositionPreferences, PanelSectionRow } from "@decky/ui";
 import { FC, memo, ReactNode, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { LuCheck, LuChevronDown, LuChevronRight, LuPencil, LuPlus, LuRadio, LuTrash2 } from "react-icons/lu";
+import { LuCheck, LuChevronDown, LuChevronRight, LuGamepad2, LuKeyboard, LuPencil, LuPlus, LuRadio, LuTrash2 } from "react-icons/lu";
 
 import { iconChipStyle } from "../../components/chipStyle";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
@@ -14,8 +14,9 @@ import { QamAction } from "../../components/QamAction";
 import { segmentItemStyle } from "../../components/segmented";
 import { useI18n } from "../../i18n";
 import { steamOverlay } from "../../mangohud/steamOverlay";
-import { focusControl } from "../../navigation/refocusWhenRemoved";
+import { focusControl, refocusWhenRemoved } from "../../navigation/refocusWhenRemoved";
 import { showModal } from "../../navigation/showModal";
+import { recordShortcut } from "../../platform/inputShortcut";
 import { canDrawOverGames } from "../../platform/overGameComposition";
 import { isCollapsed, setCollapsed } from "../../system/collapseState";
 import { theme } from "../../theme";
@@ -72,7 +73,7 @@ const FitThumb: FC<{ layout: HudLayout; capabilities: Capabilities; locale: stri
 
 /** The tick that marks the chosen design with a shape, not only a colour. */
 const Chosen: FC = () => (
-  <span aria-hidden style={{ position: "absolute", top: theme.space.xs, right: theme.space.xs, width: 18, height: 18, borderRadius: 9, display: "flex", alignItems: "center", justifyContent: "center",
+  <span aria-hidden style={{ position: "absolute", top: theme.space.xs, right: theme.space.xs, width: 18, height: 18, borderRadius: theme.shape.round, display: "flex", alignItems: "center", justifyContent: "center",
     background: theme.color.selectedFill, color: theme.color.onAccent, fontSize: 12 }}>
     <LuCheck />
   </span>
@@ -94,7 +95,7 @@ const Group: FC<{ title: string; id?: string; summary?: string; children: ReactN
       <div style={{ display: "flex", flexDirection: "column", gap: theme.space.sm, minWidth: 0, paddingTop: theme.space.md }}>
         {id ? (
           <QamAction onPress={toggle} label={title} expanded={open}
-            style={{ display: "flex", alignItems: "center", gap: theme.space.sm, minHeight: 28, padding: `0 ${theme.space.xs}px`, margin: `0 -${theme.space.xs}px`, borderRadius: theme.radius.sm, lineHeight: 1 }}>
+            style={{ display: "flex", alignItems: "center", gap: theme.space.sm, minHeight: 28, padding: `0 ${theme.space.xs}px`, margin: `0 -${theme.space.xs}px`, borderRadius: theme.shape.control, lineHeight: 1 }}>
             <span style={{ flex: "1 1 0", minWidth: 0, display: "flex", alignItems: "center" }}><Heading>{title}</Heading></span>
             {!open && summary && <span style={{ fontSize: theme.font.caption, color: theme.color.textMuted, whiteSpace: "nowrap" }}>{summary}</span>}
             <Chevron aria-hidden size={16} color={theme.color.textMuted} style={{ flexShrink: 0 }} />
@@ -106,21 +107,30 @@ const Group: FC<{ title: string; id?: string; summary?: string; children: ReactN
   );
 };
 
-/** Quiet icon action that keeps the height of its row (a name that wraps makes the row taller). Not a `DialogButton`: a theme forces
- *  `width: 100%` and a minimum height on every one in the quick access menu, which pushed the name out of its row. */
-const RowAction: FC<{ label: string; part?: string; onPress: () => void; children: ReactNode }> = ({ label, part, onPress, children }) => (
-  <QamAction onPress={onPress} label={label} part={part}
-    style={{ flex: "1 1 0", minWidth: 0, minHeight: 32, boxSizing: "border-box", display: "flex", alignItems: "center", justifyContent: "center", gap: theme.space.sm, fontSize: theme.font.caption,
-      padding: `${theme.space.xs}px ${theme.space.sm}px`, color: theme.color.textMuted, borderRadius: theme.radius.sm, background: theme.color.hairline }}>
-    {children}
-  </QamAction>
-);
+const RowAction: FC<{
+  label: string;
+  part?: string;
+  variant?: "quiet" | "button" | "icon";
+  onPress: () => void;
+  children: ReactNode;
+}> = ({ label, part, variant = "quiet", onPress, children }) => {
+  const quiet = variant === "quiet";
+  const height = quiet ? 32 : 36;
+  return (
+    <QamAction onPress={onPress} label={label} part={part}
+      style={{ flex: variant === "icon" ? `0 0 ${height}px` : "1 1 0", minWidth: 0, minHeight: height, boxSizing: "border-box",
+        display: "flex", alignItems: "center", justifyContent: "center", gap: theme.space.sm, fontSize: quiet ? theme.font.caption : theme.font.body,
+        padding: `${theme.space.xs}px ${theme.space.sm}px`, color: quiet ? theme.color.textMuted : theme.color.textPrimary,
+        borderRadius: theme.shape.control, background: theme.color.hairline }}>
+      {children}
+    </QamAction>
+  );
+};
 
-// Not a `DialogButton`: themes pad every one in the quick access menu (Duo: 1vh 1.8vh, !important), which spread the grid apart.
 const TemplateCard: FC<{ id: GalleryId; name: string; active: boolean; entry: boolean; capabilities: Capabilities; locale: string; onPick: () => void }> = memo(({ id, name, active, entry, capabilities, locale, onPick }) => (
   <QamAction onPress={onPick} label={name} pressed={active} preferredFocus={entry}
     style={{ ...iconChipStyle(active), ...(active ? {} : { background: "transparent", boxShadow: "none" }), flex: "1 1 0", minWidth: 0, boxSizing: "border-box", gap: theme.space.xs, padding: theme.space.xs, fontSize: 13,
-      color: active ? theme.color.textPrimary : theme.color.textMuted, borderRadius: theme.radius.sm, transition: "background 140ms ease, box-shadow 140ms ease, color 140ms ease" }}>
+      color: active ? theme.color.textPrimary : theme.color.textMuted, borderRadius: theme.shape.container, transition: "background 140ms ease, box-shadow 140ms ease, color 140ms ease" }}>
     <span style={{ position: "relative", display: "block", width: "100%" }}>
       <FitThumb layout={GALLERY[id]} capabilities={capabilities} locale={locale} ratio={CARD_RATIO} padding={theme.space.xs} boost={CARD_BOOST} maxScale={CARD_MAX_SCALE} />
       {active && <Chosen />}
@@ -133,7 +143,7 @@ const TemplateCard: FC<{ id: GalleryId; name: string; active: boolean; entry: bo
 const ExperienceCard: FC<{ id: GalleryId; name: string; desc: string; active: boolean; entry: boolean; layout: HudLayout; capabilities: Capabilities; locale: string; onPick: () => void }> = memo(({ id, name, desc, active, entry, layout, capabilities, locale, onPick }) => (
   <QamAction onPress={onPick} label={name} pressed={active} preferredFocus={entry} part={`experience-${id}`}
     style={{ ...iconChipStyle(active), ...(active ? {} : { background: "transparent", boxShadow: `inset 0 0 0 1px ${theme.color.hairline}` }), width: "100%", minWidth: 0, boxSizing: "border-box", flexDirection: "column", alignItems: "stretch", gap: theme.space.xs, padding: theme.space.xs,
-      color: active ? theme.color.textPrimary : theme.color.textMuted, borderRadius: theme.radius.sm, transition: "background 140ms ease, box-shadow 140ms ease, color 140ms ease" }}>
+      color: active ? theme.color.textPrimary : theme.color.textMuted, borderRadius: theme.shape.container, transition: "background 140ms ease, box-shadow 140ms ease, color 140ms ease" }}>
     <span style={{ position: "relative", display: "block", width: "100%" }}>
       <FitThumb layout={layout} capabilities={capabilities} locale={locale} ratio={CARD_RATIO} padding={theme.space.xs} boost={CARD_BOOST} maxScale={CARD_MAX_SCALE} />
       {active && <Chosen />}
@@ -145,7 +155,68 @@ const ExperienceCard: FC<{ id: GalleryId; name: string; desc: string; active: bo
   </QamAction>
 ));
 
-export const HudV2Block: FC<{ runtime: HudRuntime; onUseClassic: () => void }> = ({ runtime, onUseClassic }) => {
+export const HudShortcutRow: FC<{ runtime: HudRuntime; shortcut?: string }> = ({ runtime, shortcut }) => {
+  const { t } = useI18n();
+  type Status = "idle" | "listening" | "unsupported" | "noPad" | "saved" | "failed" | "timeout" | "cancelled";
+  const [status, setStatus] = useState<Status>("idle");
+  const [preview, setPreview] = useState("");
+  const recording = status === "listening" || status === "unsupported" || status === "noPad";
+  const row = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (status !== "idle") row.current?.scrollIntoView?.({ block: "nearest" });
+  }, [status, preview]);
+  useEffect(() => {
+    const win = row.current?.ownerDocument.defaultView;
+    if (!recording || !win) return;
+    return recordShortcut(win, runtime, (next, reason) => {
+      if (!next) return setStatus(reason ?? "cancelled");
+      setStatus("idle");
+      void runtime.setShortcut(next).then((ok) => {
+        setStatus((current) => current === "idle" ? (ok ? "saved" : "failed") : current);
+      });
+    }, setStatus, setPreview);
+  }, [recording, runtime]);
+
+  const hint = {
+    idle: shortcut ? "hint" : "start", listening: "prompt", unsupported: "invalid", noPad: "noPad",
+    saved: "saved", failed: "failed", timeout: "timeout", cancelled: "cancelled",
+  }[status];
+  const value = recording ? preview : shortcut;
+  const Icon = status === "saved" ? LuCheck : value && !value.startsWith("Pad:") ? LuKeyboard : LuGamepad2;
+  const label = value ? value.replace(/^Pad:/, "").split("+").join(" + ")
+    : t(recording ? "hud2.shortcut.listening" : "hud2.shortcut.record");
+  return (
+    <Group title={t("hud2.shortcut.title")}>
+      <div ref={row} style={{ display: "flex", flexDirection: "column", gap: theme.space.xs }}
+        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setStatus("idle"); }}>
+        <Focusable flow-children="row" style={{ display: "flex", gap: theme.space.sm }}>
+          <RowAction label={label} part="hud-shortcut" variant="button" onPress={() => {
+            setPreview("");
+            setStatus(recording ? "cancelled" : "listening");
+          }}>
+            <Icon aria-hidden size={16} style={{ flexShrink: 0 }} />
+            <span aria-live="polite" style={{ overflowWrap: "anywhere", textAlign: "center", textWrap: "balance" }}>{label}</span>
+          </RowAction>
+          {shortcut && !recording && (
+            <RowAction label={t("hud2.shortcut.clear")} part="hud-shortcut-clear" variant="icon"
+              onPress={() => {
+                refocusWhenRemoved(row.current?.querySelector<HTMLElement>('[data-pdc-part="hud-shortcut-clear"]') ?? null);
+                setStatus("idle");
+                void runtime.setShortcut(undefined).then((ok) => { if (!ok) setStatus("failed"); });
+              }}>
+              <LuTrash2 aria-hidden size={16} />
+            </RowAction>
+          )}
+        </Focusable>
+        <NoticeRow tone={status === "failed" || status === "noPad" || status === "unsupported" ? "warn" : "info"}>
+          {t(`hud2.shortcut.${hint}`)}
+        </NoticeRow>
+      </div>
+    </Group>
+  );
+};
+
+export const HudV2Block: FC<{ runtime: HudRuntime; onUseClassic?: () => void }> = ({ runtime, onUseClassic }) => {
   const { t, lang } = useI18n();
   const view = useHudView(runtime);
   const [graceOver, setGraceOver] = useState(false);
@@ -196,14 +267,14 @@ export const HudV2Block: FC<{ runtime: HudRuntime; onUseClassic: () => void }> =
     return () => window.clearTimeout(timer);
     // metricsKey stands for metrics.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runtime, live, metricsKey, view.game?.liveAppid, view.steamInFront]);
+  }, [runtime, live, metricsKey, view.game?.liveAppid, view.steamInFront, view.hiddenByShortcut]);
   useEffect(() => {
     if (!live) return undefined;
     return () => {
       // When Steam hands the screen back the overlay watches again by itself; only stop what nobody else needs.
       window.setTimeout(() => {
         const now = runtime.snapshot();
-        const overlayWatching = !!(now.state?.settings.enabled && now.state.settings.mode === "v2" && now.game && !now.steamInFront);
+        const overlayWatching = !!(now.state?.settings.enabled && now.state.settings.mode === "v2" && now.game && !now.steamInFront && !now.hiddenByShortcut);
         if (!overlayWatching) void runtime.stream.watch(false, []);
       }, LIVE_DELAY_MS * 2);
     };
@@ -212,9 +283,9 @@ export const HudV2Block: FC<{ runtime: HudRuntime; onUseClassic: () => void }> =
   if (!state || !settings || !layout) return null;
   const { capabilities } = state;
   const save = (patch: Partial<typeof settings>) => void runtime.save({ ...settings, ...patch });
-  const drawable = canDrawOverGames();
+  const drawable = !!onUseClassic && canDrawOverGames();
   const globalsMissing = drawable && graceOver && !view.overlayMounted;
-  const steamHudOn = settings.enabled && steamOverlay.diagnostics().master_enabled === true;
+  const steamHudOn = !!onUseClassic && settings.enabled && steamOverlay.diagnostics().master_enabled === true;
   const own = Object.values(settings.layouts);
   const full = own.length >= MAX_LAYOUTS;
   const active = settings.layouts[settings.active];
@@ -268,9 +339,14 @@ export const HudV2Block: FC<{ runtime: HudRuntime; onUseClassic: () => void }> =
 
   return (
     <>
-      {(!drawable || globalsMissing) && (
+      {onUseClassic && (!drawable || globalsMissing) && (
         <PanelSectionRow>
           <NoticeRow tone="warn" action={{ label: t("hud2.useClassic"), onPress: onUseClassic }}>{t(drawable ? "hud2.noGlobals" : "hud2.noOverlay")}</NoticeRow>
+        </PanelSectionRow>
+      )}
+      {drawable && !globalsMissing && settings.enabled && !view.game && (
+        <PanelSectionRow>
+          <NoticeRow>{t("hud2.noGame")}</NoticeRow>
         </PanelSectionRow>
       )}
       {steamHudOn && (

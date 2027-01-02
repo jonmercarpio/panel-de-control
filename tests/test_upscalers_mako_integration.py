@@ -11,13 +11,17 @@ from upscalers.service import UpscalerError
 
 
 class FakeMako:
-    def status(self):
+    def record_games(self, owners):
+        pass
+    def status(self, **_):
         return {"installed": True, "ready": True}
 
     def install(self, cache):
         return self.status()
 
-    def set_game(self, appid, name, config, exe=None):
+    def set_game(self, appid, name, config, exe=None, *, flatpak=False, live=None, masked=False):
+        self.flatpak = flatpak
+        self.masked = masked
         return {"env": {"MAKO": "private-command"}, "wrappers": ["private-wrapper"], "profile": config}
 
     def profile_line(self, appid):
@@ -74,7 +78,7 @@ def test_spatial_only_mako5_profile_reports_line_five(steam, fake_catalog, proc)
 def test_mako_errors_are_stable_without_details(steam, fake_catalog, proc):
     service = _service(steam, fake_catalog, proc)
     class Failed(FakeMako):
-        def set_game(self, *args):
+        def set_game(self, *args, **kwargs):
             raise mako.MakoError("mako_dll_incompatible")
     service.mako = Failed()
     with pytest.raises(UpscalerError, match="mako_dll_incompatible"):
@@ -110,7 +114,9 @@ def test_mako_rpc_tracks_safe_actions_and_never_receipt_values(plugin, monkeypat
 def test_mako_requested_and_applied_are_distinct_from_runtime(steam, fake_catalog, proc):
     service = _service(steam, fake_catalog, proc)
     class Configured(FakeMako):
-        def status(self):
+        def record_games(self, owners):
+            pass
+        def status(self, **_):
             return {"profiles": {APPID: {"mode": "fixed", "multiplier": 2, "target_fps": 60, "max_multiplier": 3}}}
     service.mako = Configured()
     requested = {"mode": "adaptive", "target_fps": 90, "max_multiplier": 4, "env": "private-command"}
@@ -125,7 +131,9 @@ def test_mako_requested_and_applied_are_distinct_from_runtime(steam, fake_catalo
 def test_support_state_has_applied_mako_without_runtime_scan(steam, fake_catalog, proc):
     service = _service(steam, fake_catalog, proc)
     class Configured(FakeMako):
-        def status(self):
+        def record_games(self, owners):
+            pass
+        def status(self, **_):
             return {"installed": True, "ready": False, "reason": "mako_unchecked",
                     "profiles": {APPID: {"enabled": True, "mode": "fixed", "multiplier": 3}},
                     "extra": "private-command"}
@@ -145,9 +153,11 @@ def test_support_state_has_applied_mako_without_runtime_scan(steam, fake_catalog
 class StoredMako(FakeMako):
     def __init__(self):
         self.profiles = {}
-    def status(self):
+    def record_games(self, owners):
+        pass
+    def status(self, **_):
         return {"profiles": dict(self.profiles)}
-    def set_game(self, appid, name, config, exe=None):
+    def set_game(self, appid, name, config, exe=None, *, flatpak=False, live=None, masked=False):
         self.profiles[appid] = config
         return {"profile": config}
     def runtime(self, appid):
@@ -169,6 +179,9 @@ def test_shortcut_identity_survives_alias_but_isolates_paths(steam, fake_catalog
     installed.clear()
     installed["222"] = Installed("222", "Renamed", tmp_path / "one", 4, "game.exe", True, True)
     assert service.mako_status("222")["profiles"] == {"222": {"multiplier": 3}}
+    status = service.mako.status
+    monkeypatch.setattr(service.mako, "status", lambda **kwargs: {**status(**kwargs), "lossless_blocked": [key, "42"]})
+    assert service.mako_status("222")["lossless_blocked"] == ["222", "42"]
     assert service.mako_runtime("222")["requested"] == {"multiplier": 3}
     assert service.get_launch_receipt("222", "mako") == receipt
     installed["333"] = Installed("333", "Renamed", tmp_path / "two", 4, "game.exe", True, True)
@@ -273,3 +286,113 @@ def test_relaunch_keeps_the_start_of_the_session_that_is_finishing(steam, fake_c
     service.session_mako_runtime(APPID)
     service.session_mako_runtime(APPID)
     assert seen == [100.0, 200.0]
+
+
+def test_a_shortcut_moved_from_lossless_to_mako_keeps_its_cover_label(steam, fake_catalog, proc, monkeypatch, tmp_path):
+    # PDC-4NK2 (#1937): the cover is matched by the shortcut's own id, but Mako keys the profile by launch identity.
+    from upscalers.games import Installed
+    service = _service(steam, fake_catalog, proc)
+    live = "3675722964"
+    game = Installed(live, "Assassin's Creed Syndicate", tmp_path / "acs", 4, "ACS.exe", True, True)
+    monkeypatch.setattr(service, "_find", lambda appid: game if appid == live else None)
+    monkeypatch.setattr(service.lsfg, "status", lambda: {"profiles": {live: {"multiplier": 2}}})
+    assert service.overview()["engines"] == {live: {"lossless": {"multiplier": 2}}}
+
+    monkeypatch.setattr(service.lsfg, "status", lambda: {"profiles": {}})
+    key = service._launch_owner(live, mako_profile=True)
+    assert key != live
+    saved = {"enabled": True, "engine": 5, "lsfg4": True, "mode": "adaptive", "multiplier": 2, "live": live}
+    service.mako.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    service.mako.manifest_path.write_text(json.dumps({"schema": 1, "files": {}, "profiles": {key: saved}}))
+    assert service.overview()["engines"] == {live: {"lossless": {"multiplier": None, "generation": 4}}}
+
+
+@pytest.mark.parametrize("mode,shown", [("fixed", 4), ("adaptive", None)])
+def test_the_fixed_multiplier_is_not_announced_when_mako_follows_a_target_fps(steam, fake_catalog, proc, mode, shown):
+    # PDC-3KJE (#1986): ×4 left over from fixed mode, ×3 as the ceiling and ×2 really running.
+    service = _service(steam, fake_catalog, proc)
+    saved = {"enabled": True, "engine": 5, "lsfg4": False, "mode": mode, "multiplier": 4, "target_fps": 120,
+             "max_multiplier": 3, "live": APPID}
+    service.mako.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    service.mako.manifest_path.write_text(json.dumps({"schema": 1, "files": {}, "profiles": {APPID: saved}}))
+    assert service.overview()["engines"][APPID]["mako"]["multiplier"] == shown
+
+
+def test_a_shortcut_whose_game_moved_keeps_its_profile_and_receipt(steam, fake_catalog, proc, monkeypatch, tmp_path):
+    from upscalers import games
+    from upscalers.games import Installed
+    service = _service(steam, fake_catalog, proc)
+    service.mako = StoredMako()
+    installed = {"111": Installed("111", "Game", tmp_path / "A", 4, "game.exe", True, True)}
+    monkeypatch.setattr(service, "_find", installed.get)
+    monkeypatch.setattr(games, "find_installed", lambda home, appid, lookup=None, steam_library=None: installed.get(appid))
+    receipt = {"version": 1, "env": [], "wrappers": {"before": [], "applied": [], "added": []}}
+    service.mako_game("111", {"multiplier": 3})
+    service.set_launch_receipt("111", "generator", receipt)
+    installed["111"] = Installed("111", "Game", tmp_path / "B", 4, "game.exe", True, True)
+    assert service.mako_runtime("111")["requested"] == {"multiplier": 3}
+    assert service.get_launch_receipt("111", "generator") == receipt
+    service.mako_game("111", {"multiplier": 4})
+    assert list(service.mako.profiles.values()) == [{"multiplier": 4}]
+    # Another shortcut now where the first one was has its own.
+    installed["222"] = Installed("222", "Other", tmp_path / "A", 4, "game.exe", True, True)
+    assert service.mako_runtime("222")["requested"] is None and service.get_launch_receipt("222", "generator") is None
+
+
+def test_shortcuts_on_one_launcher_stay_apart_when_it_moves(steam, fake_catalog, proc, monkeypatch, tmp_path):
+    from upscalers import games
+    from upscalers.games import Installed
+    service = _service(steam, fake_catalog, proc)
+    service.mako = StoredMako()
+    installed = {}
+    monkeypatch.setattr(service, "_find", installed.get)
+    monkeypatch.setattr(games, "find_installed", lambda home, appid, lookup=None, steam_library=None: installed.get(appid))
+    for folder in ("A", "B"):
+        for appid in ("111", "222", "333"):
+            installed[appid] = Installed(appid, appid, tmp_path / folder, 4, "emulator", True, True)
+        if folder == "A":
+            for multiplier, appid in enumerate(installed, 2):
+                service.mako_game(appid, {"multiplier": multiplier})
+    service.mako_game("111", {"multiplier": 2})
+    assert [service.mako_runtime(appid)["requested"] for appid in installed] == [{"multiplier": 2}, {"multiplier": 3}, {"multiplier": 4}]
+
+
+def test_mako5_launch_options_follow_whether_mesa_disguises_the_gpu(steam, fake_catalog, proc, monkeypatch):
+    service = _service(steam, fake_catalog, proc)
+    exe = service._mako_exe(APPID, service._find(APPID))[0].replace("\\", "/").rpartition("/")[2].casefold()
+    service.mako = FakeMako()
+    service.mako.saved_for = lambda: {APPID: (False, True)}
+    written = {"MAKO_PROFILE": f"pdc-{APPID}"}
+    monkeypatch.setattr(service, "_launch_receipt", lambda appid, owner: ({}, written))
+    monkeypatch.setattr(mako, "masked_games", lambda: frozenset({exe}))
+    status = {"broken": [], "profile_games": {APPID: APPID}}
+    service.gpu = "rdna3"
+    assert service._mako_broken(status) == []
+    service.gpu, service._mesa_masked = "intel", None
+    # Until Steam has the option, saving the profile is not enough.
+    service.mako_game(APPID, {"multiplier": 2})
+    assert service.mako.masked is True and service._mako_broken(status) == [APPID]
+    written["force_vk_vendor"] = "-1"
+    assert service._mako_broken(status) == []
+    # Mesa no longer hides it from any game.
+    service._mesa_masked = frozenset()
+    service.mako_game(APPID, {"multiplier": 2})
+    assert service._mako_broken(status) == [APPID]
+
+
+def test_an_executable_chosen_while_mako_is_checked_does_not_keep_the_other_answer(steam, fake_catalog, proc, monkeypatch):
+    service = _service(steam, fake_catalog, proc)
+    service.gpu, service.mako = "intel", FakeMako()
+    service.mako.saved_for = lambda: {APPID: (False, True)}
+    monkeypatch.setattr(service, "_launch_receipt", lambda appid, owner: ({}, {"MAKO_PROFILE": f"pdc-{APPID}"}))
+    entry = service._game_state(APPID)
+
+    def chosen_meanwhile(appid, installed):
+        masked = entry.get("exe") is None
+        entry["exe"] = "other.exe"
+        return "", masked
+
+    monkeypatch.setattr(service, "_mako_exe", chosen_meanwhile)
+    status = {"broken": [], "profile_games": {APPID: APPID}}
+    service._mako_broken(status)
+    assert service._mako_broken(status) == []

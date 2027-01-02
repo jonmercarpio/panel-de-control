@@ -1,7 +1,9 @@
 using PanelDeControl.Core.FileSystem;
 using PanelDeControl.Core.Upscalers;
+using PanelDeControl.Hardware.Hud;
 using PanelDeControl.Hardware.Reports;
 using PanelDeControl.Hardware.Themes;
+using PanelDeControl.Hardware.Updates;
 using PanelDeControl.Hardware.Upscalers;
 
 namespace PanelDeControl.Hardware;
@@ -13,6 +15,12 @@ public static class Program
         if (!OperatingSystem.IsWindows())
         {
             return 1;
+        }
+
+        if (args is ["--release-macro-buttons"])
+        {
+            new AllyMacroButtons().Release();
+            return 0;
         }
 
         // The companion starts both at sign-in (themes) and from the widget; one copy owns the pipes.
@@ -77,7 +85,19 @@ public static class Program
             // Made here, under the Windows check: the analyzer does not carry it into the supervised lambdas.
             Func<IReadOnlyDictionary<int, ProcessEntry>> gameProcesses = gameMixer.Processes;
             var gameSuspender = new NtGameProcessSuspender();
-            var themeService = new ThemeService(ThemeLibrary.DefaultRoot, themeChannel, steam, PackageTempFolder.ResolveOrUnavailable());
+            var themeData = Path.GetDirectoryName(ThemeLibrary.DefaultRoot)!;
+            using var connect = new ConnectClient(ConnectClient.Origin, Path.Combine(themeData, "connect-session.json"));
+            var panelVersion = PackageVersion.Read();
+            var themeChannels = new ThemeChannelService(
+                themeChannel,
+                connect,
+                new ChannelChoices(Path.Combine(themeData, "theme-channels.json")),
+                new NewestReleaseList(Path.Combine(themeData, "theme-releases.json"), ReleaseSignature.Keys),
+                new ThemeAccessRecord(Path.Combine(themeData, "theme-access.json")),
+                new ThemeKeeps(Path.Combine(themeData, "theme-keeps.json"), Path.Combine(themeData, "theme-copies")),
+                () => panelVersion,
+                () => localCollector.CachedProfile is { IsGeneric: false } profile ? profile.DisplayName : null);
+            var themeService = new ThemeService(ThemeLibrary.DefaultRoot, themeChannel, steam, PackageTempFolder.ResolveOrUnavailable(), themeChannels);
             var themeEngine = new SteamThemeEngine(
                 steamDevTools,
                 steam,
@@ -88,23 +108,27 @@ public static class Program
                 readProfileKey: () => localCollector.ProfileKey,
                 clock: clock);
             var focusReturner = new GameBarFocusReturner(themeEngine);
+            var analytics = ProductAnalytics.FromEnvironment(themeData, () => localCollector.CachedProfile);
             var themesServer = new ThemesPipeServer(
                 ThemesPipeServer.PackagedPipeName,
                 new ThemesController(themeService, themeEngine, focusReturner),
-                PackageNamedPipeServerFactory.CreateControl);
+                PackageNamedPipeServerFactory.CreateControl) { Analytics = analytics };
 
             var upscalerData = UpscalerData.LoadEmbedded();
             var upscalerStore = new UpscalerStateStore(UpscalerPaths.StateFile);
             var steamRoots = new SteamRootSource(steam);
             Func<IReadOnlyList<string>> steamRootList = steamRoots.Roots;
             Func<IReadOnlyList<string>> runningImages = RunningImages.Read;
+            var xboxInventory = new XboxGameInventory(PhysicalFileSystem.Instance);
+            _ = xboxInventory.WarmUp();
+            var upscalerGames = new SteamGames(PhysicalFileSystem.Instance, steamRootList, xboxInventory.All, steamRoots.ActiveProfile);
             var upscalerIdentity = new DeviceIdentityReader(DeviceCatalogResource.TryLoad());
             var upscalerService = new UpscalerService(
                 upscalerData,
                 upscalerStore,
                 new AssetCache(UpscalerPaths.CacheRoot, UpscalerPaths.Tar),
                 PhysicalFileSystem.Instance,
-                new SteamGames(PhysicalFileSystem.Instance, steamRootList),
+                upscalerGames,
                 runningImages,
                 () => GpuFamilyReader.Read(upscalerData.GpuRules),
                 () => upscalerIdentity.Read().Profile?.Key,
@@ -132,15 +156,24 @@ public static class Program
                 upscalerService,
                 PackageNamedPipeServerFactory.CreateConcurrentControl);
 
-            var upscalerGames = new SteamGames(PhysicalFileSystem.Instance, steamRootList);
+            Func<IReadOnlyDictionary<string, string>> installedRoots = () => upscalerStore.InstalledAppIds
+                .Select(appId => (AppId: appId, Root: XboxGameInventory.IsSyntheticAppId(appId)
+                    ? upscalerStore.Install(appId)?.Install.Target : upscalerGames.Find(appId)?.Root))
+                .Where(game => game.Root is not null)
+                .ToDictionary(game => game.AppId, game => game.Root!, StringComparer.Ordinal);
+            var hud = new HudController(new HudSettingsStore(HudSettingsStore.DefaultPath()),
+                new HudGameReader(upscalerGames, steamRoots),
+                new HudFrameGen(upscalerStore, installedRoots, new InGameFactsReader(UpscalerService.IsInstalled, upscalerData.Catalog.AnrProvider),
+                    InGameBadgeService.ProcessStart),
+                new HudBackgrounds(upscalerGames, steamRootList, steamRoots.ActiveProfile),
+                () => focusReturner.GameBarOpen);
+            Func<CancellationToken, Task> runHud = hud.RunAsync;
+            Func<CancellationToken, Task> serveHud = hud.ServeAsync;
             using var inGameOverlay = new InGameOverlayWindow();
             var inGameBadge = new InGameBadgeService(
                 upscalerStore,
                 upscalerData,
-                () => upscalerStore.InstalledAppIds
-                    .Select(appId => (AppId: appId, Root: upscalerGames.Find(appId)?.Root))
-                    .Where(game => game.Root is not null)
-                    .ToDictionary(game => game.AppId, game => game.Root!, StringComparer.Ordinal),
+                installedRoots,
                 inGameOverlay,
                 ForegroundProcessReader.Read,
                 new InGameFactsReader(UpscalerService.IsInstalled, upscalerData.Catalog.AnrProvider));
@@ -149,7 +182,7 @@ public static class Program
             var reportServer = new ReportPipeServer(
                 ReportPipeServer.PackagedPipeName,
                 new ReportController(
-                    () => ThemesResponseBuilder.Build(themeService.Catalog, themeService.Library(), themeService.Settings(), themeEngine.Status),
+                    () => ThemesResponseBuilder.Build(themeService.Catalog, themeService.Library(), themeService.Settings(), themeEngine.Status, channels: themeChannels, report: true),
                     () => serviceClient.ReadInventory(clock),
                     new DeviceIdentityReader(DeviceCatalogResource.TryLoad()),
                     new ReportSender(
@@ -164,12 +197,23 @@ public static class Program
                         upscalerService.Device,
                         appId,
                         game => System.Text.Json.Nodes.JsonNode.Parse(UpscalersWireCodec.SerializeResponse(
-                            upscalerService.HandleAsync(UpscalersRequest.Diagnose(game), CancellationToken.None).GetAwaiter().GetResult()))?["diagnosis"])),
+                            upscalerService.HandleAsync(UpscalersRequest.Diagnose(game), CancellationToken.None).GetAwaiter().GetResult()))?["diagnosis"],
+                        upscalerGames.Census))
+                { Analytics = analytics, SteamPath = () => OperatingSystem.IsWindows() ? steam.SteamPath : null },
+                PackageNamedPipeServerFactory.CreateControl);
+
+            using var updateHttp = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            var updateService = new UpdateService(updateHttp, PanelData.Folder("updates"), PackageVersion.Read(), new ElevatedSetupLauncher());
+            var updatesServer = new UpdatesPipeServer(
+                UpdatesPipeServer.PackagedPipeName,
+                updateService,
                 PackageNamedPipeServerFactory.CreateControl);
 
             using var brokerLifetime = new CancellationTokenSource();
             var token = brokerLifetime.Token;
             await Task.WhenAll(
+                SuperviseAsync("hud", () => runHud(token), token),
+                SuperviseAsync("hud.pipe", () => serveHud(token), token),
                 SuperviseAsync("snapshot", () => snapshotServer.RunAsync(token), token),
                 SuperviseAsync("volume", () => volumeServer.RunUntilCancelledAsync(token), token),
                 SuperviseAsync("brightness", () => brightnessServer.RunUntilCancelledAsync(token), token),
@@ -177,9 +221,12 @@ public static class Program
                 SuperviseAsync("refresh", () => refreshServer.RunUntilCancelledAsync(token), token),
                 SuperviseAsync("cpu", () => cpuServer.RunUntilCancelledAsync(token), token),
                 SuperviseAsync("reports", () => reportServer.RunUntilCancelledAsync(token), token),
+                SuperviseAsync("updates", () => updatesServer.RunUntilCancelledAsync(token), token),
+                SuperviseAsync("updates.schedule", () => updateService.RunAsync(token), token),
                 SuperviseAsync("upscalers", () => upscalersServer.RunUntilCancelledAsync(token), token),
                 SuperviseAsync("upscalers.ingame", () => inGameBadge.RunAsync(token), token),
                 SuperviseAsync("upscalers.inject", () => upscalerInjector.RunAsync(token), token),
+                SuperviseAsync("themes.review", () => themeService.RunReviewAsync(token), token),
                 SuperviseAsync("themes.engine", () => themeEngine.RunAsync(token), token),
                 SuperviseAsync("themes.pipe", () => themesServer.RunUntilCancelledAsync(token), token),
                 SuperviseAsync("themes.focus", () => focusReturner.RunAsync(token), token),

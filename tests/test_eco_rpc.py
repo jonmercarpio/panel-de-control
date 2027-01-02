@@ -34,9 +34,21 @@ def _make_plugin(tmp_path, monkeypatch, boost=None):
     from tdp.types import TdpLimits, TdpResult
 
     class _FakeBackend:
+        tells_power, withholds_reading, partial_read = True, False, False
+        told_rails = {}
+        can_hold = staticmethod(lambda rails: True)
         supported = True
         supports_levels = True
         name = "fake"
+
+        def factory_power(self):
+            return None
+
+        def machine_power_known(self):
+            return True
+
+        def read_profile(self):
+            return None
 
         def get_limits(self):
             return TdpLimits(min_w=5, default_w=15, max_w=20, max_ac_w=20)
@@ -77,6 +89,13 @@ def test_get_eco_state_shape(tmp_path, monkeypatch):
     assert st["enabled"] is False
     assert st["tdp_min_w"] == 5
     assert st["affects_boost"] is True
+
+
+def test_download_mode_does_not_promise_power_it_cannot_change(tmp_path, monkeypatch):
+    p = _make_plugin(tmp_path, monkeypatch)
+    assert asyncio.run(p.get_eco_state())["affects_tdp"] is True
+    p._tdp_backend.supported = False
+    assert asyncio.run(p.get_eco_state())["affects_tdp"] is False
 
 
 def test_eco_on_forces_min_tdp_and_boost_off(tmp_path, monkeypatch):
@@ -121,12 +140,11 @@ def test_eco_off_restores(tmp_path, monkeypatch):
     boost = _FakeToggle(on=True)
     p = _make_plugin(tmp_path, monkeypatch, boost=boost)
     p._init()
-    before = p._effective_levels(None)[0]["pl1"]  # normal setpoint before eco
     asyncio.run(p.set_eco(True, 55))
     assert p._effective_levels(None)[0]["pl1"] == 5  # forced to min while on
     st = asyncio.run(p.set_eco(False, 0))
     assert st["enabled"] is False
-    assert p._effective_levels(None)[0]["pl1"] == before  # restored, not stuck at min
+    assert p._effective_levels(None)[0]["pl1"] == 15  # what the machine had, not stuck at min
     assert boost.enabled() is True  # boost restored to saved setting
 
 
@@ -200,6 +218,11 @@ class _FakeScreen:
 class _FakeInput:
     def __init__(self):
         self.sources, self.opened, self.closed = [], 0, 0
+        self.heard_gamepad = False
+
+    def hears_gamepad(self):
+        assert threading.current_thread() is not threading.main_thread()
+        return self.heard_gamepad
 
     def open(self):
         self.opened += 1
@@ -290,6 +313,42 @@ def test_raw_input_lights_the_panel_and_tells_the_frontend(tmp_path, monkeypatch
     asyncio.run(run())
     assert screen.calls == [True, False] and emitted == ["pdc_eco_input"]
     assert p._input_wake.closed >= 1
+
+
+def test_silence_is_only_reported_once_the_gamepad_was_heard(tmp_path, monkeypatch):
+    p, _screen, emitted = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys.modules["main"], "_ECO_RESCAN_S", 0.01)
+
+    async def run():
+        assert (await p.get_eco_state())["input_idle_s"] is None
+        assert (await p.set_eco(True, 50))["input_idle_s"] == 0
+        p._eco_input_at -= 40
+        assert (await p.get_eco_state())["input_idle_s"] is None
+        p._input_wake.heard_gamepad = True
+        await _until(lambda: p._eco_input_idle() is not None)
+        assert (await p.get_eco_state())["input_idle_s"] >= 40
+        p._input_wake.sources.append("pad")
+        await _until(lambda: emitted)
+        assert (await p.get_eco_state())["input_idle_s"] < 40
+        await _leave(p)
+
+    asyncio.run(run())
+
+
+def test_leaving_download_mode_logs_what_counted_as_input(tmp_path, monkeypatch):
+    p, _screen, emitted = _setup(tmp_path, monkeypatch)
+    written = []
+    diary = types.SimpleNamespace(write=lambda level, source, event, **data: written.append((source, event, data)))
+    monkeypatch.setattr(sys.modules["main"].journal, "active", diary)
+
+    async def run():
+        await p.set_eco(True, 50)
+        p._input_wake.sources.append("Valve controller")
+        await _until(lambda: emitted)
+        await _leave(p)
+
+    asyncio.run(run())
+    assert ("eco", "input_sources", {"reported": [{"source": "Valve controller", "count": 1}]}) in written
 
 
 def test_expired_lease_wakes_the_panel(tmp_path, monkeypatch):

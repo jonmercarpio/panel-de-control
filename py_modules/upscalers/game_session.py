@@ -7,9 +7,11 @@ when Panel loaded, or a context set by a profile editor, is "attached" with no o
 import threading
 import time
 
+from . import proton_runtime
+
 SHORT_SESSION_S = 90
 PROBE_DELAYS_S = (5, 20)
-LAST_PROBE_EVERY_S = 30
+LAST_PROBE_EVERY_S = 120
 MAX_PROCESS_NAMES = 10
 _QUIET = frozenset({"reaper", "bwrap", "pv-adverb", "pressure-vessel", "wineserver", "services.exe", "winedevice.exe",
                     "plugplay.exe", "svchost.exe", "rpcss.exe", "conhost.exe", "explorer.exe", "tabtip.exe", "steam.exe",
@@ -31,12 +33,62 @@ def process_summary(table, appid, game_tree):
         name = process.name[:32]
         if name not in _QUIET and name not in names and len(names) < MAX_PROCESS_NAMES:
             names.append(name)
-    return {"reaper": reaper, "processes": len(tree), "names": names}
+    result = {"reaper": reaper, "processes": len(tree), "names": names}
+    for process in tree:
+        if process.name in ("python3", "python", "reaper"):
+            runtime = proton_runtime.from_command(process.argv)
+            if runtime:
+                result["proton"] = runtime
+                break
+    return result
+
+
+def runtime_signal(record: dict) -> str | None:
+    injections = record.get("injections")
+    if record.get("ended_by") != "game_stopped" or not isinstance(injections, dict) or not injections:
+        return None
+    runtime = record.get("mako_runtime")
+    mako = injections.get("mako")
+    if isinstance(mako, dict) and not (mako.get("spatial") or mako.get("fg")):
+        if len(injections) == 1:
+            return None
+        mako = None
+    if isinstance(mako, dict) and isinstance(runtime, dict) and runtime.get("observed") is True:
+        if runtime.get("error") == "mako_runtime_error":
+            return "mako_error"
+        if mako.get("spatial") and runtime.get("scaling_active") is False:
+            if runtime.get("scaling_inactive_reason") == "gamescope-presentation-target-no-headroom":
+                return "mako_no_headroom"
+            return "mako_scaling_inactive"
+    probes = record.get("process")
+    if record.get("outcome") == "short" and isinstance(probes, list) and any(
+        isinstance(p, dict) and p.get("names") for p in probes
+    ):
+        return "scaler_short_session"
+    log = record.get("lsfg_log")
+    log = log if isinstance(log, dict) else {}
+    # Mako only scales here and Lossless generates: its log is the one that tells whether frames could be generated.
+    if isinstance(mako, dict) and not mako.get("fg") and "lossless" in injections and log.get("status") in ("observed", "no_new_lines"):
+        return "lsfg_profile_seen" if log.get("profile_selected") else "lsfg_profile_unseen"
+    if isinstance(mako, dict) and isinstance(runtime, dict):
+        if runtime.get("observed") is False:
+            last = runtime.get("last_run") or {}
+            if mako.get("fg") and last.get("this_session") and last.get("role") == "frame-generation":
+                if last.get("error"):
+                    return "mako_error"
+                if type(last.get("active")) is bool:
+                    return "mako_active" if last["active"] else "mako_inactive"
+            return "mako_unobserved"
+        if runtime.get("observed") is True and mako.get("fg") and isinstance(runtime.get("active"), bool):
+            return "mako_active" if runtime["active"] else "mako_inactive"
+    if "lossless" in injections and log.get("status") == "observed":
+        return "lsfg_profile_seen" if log.get("profile_selected") else "lsfg_profile_unseen"
+    return None
 
 
 class GameSessions:
     def __init__(self, *, injections, runtime, probe, emit, submit, submit_later,
-                 on_start=None, on_launch=None, log_cursor=None, log_window=None, clock=time.monotonic, wall=time.time):
+                 on_start=None, on_launch=None, log_cursor=None, log_window=None, resolve=None, clock=time.monotonic, wall=time.time):
         self._injections = injections
         self._runtime = runtime
         self._probe = probe
@@ -47,26 +99,30 @@ class GameSessions:
         self._on_launch = on_launch
         self._log_cursor = log_cursor
         self._log_window = log_window
+        self._resolve = resolve
         self._clock = clock
         self._wall = wall
         self._lock = threading.Lock()
         self._session = None
 
-    def transition(self, previous, current, launch=False):
+    def transition(self, previous, current, launch=False, *, signal=None):
         if previous == current:
             return
         now = self._clock()
-        cursor = self._cursor()
+        wall_ms = self._wall() * 1000
+        live = self._live(current) if current is not None else None
+        cursor = self._cursor(live) if live is not None else None
         with self._lock:
             ended, self._session = self._session, None
             started = None
             if current is not None:
                 started = self._session = {
-                    "appid": str(current), "started": now, "start": "launch" if launch else "attached",
+                    "appid": str(current), "live": live, "started": now, "start": "launch" if launch else "attached",
                     "injections": None, "reason": "not_captured", "probes": [], "timers": [],
-                    "log_start": cursor}
+                    "log_start": cursor, "start_ms": wall_ms, "signal": signal}
         if ended is not None:
-            ended["log_end"] = cursor
+            ended["end_ms"] = wall_ms
+            ended["log_end"] = self._cursor(ended["live"])
             self._cancel(ended)
             ended["ended"], ended["ended_by"] = now, "game_stopped" if current is None else "context_change"
             self._submit(lambda: self._finish(ended))
@@ -106,9 +162,16 @@ class GameSessions:
             if cancel is not None:
                 cancel()
 
-    def _cursor(self):
+    def _live(self, appid):
+        """The appid Steam runs the game under: a shortcut's sessions arrive under its name."""
         try:
-            return self._log_cursor() if self._log_cursor is not None else None
+            return str(self._resolve and self._resolve(str(appid)) or appid)
+        except Exception:  # noqa: BLE001 — logging cannot interrupt a session
+            return str(appid)
+
+    def _cursor(self, live):
+        try:
+            return self._log_cursor(live) if self._log_cursor is not None else None
         except Exception:  # noqa: BLE001 — logging cannot interrupt a session
             return None
 
@@ -124,10 +187,16 @@ class GameSessions:
             session["injections"], session["reason"] = found, None
 
     def _probe_at(self, session, label):
+        if session["live"].startswith("ns:"):
+            # A game already running when Panel starts comes before the service that knows its appid.
+            session["live"] = self._live(session["appid"])
         try:
-            sample = self._probe(session["appid"])
+            sample = self._probe(session["live"])
         except Exception as error:  # noqa: BLE001
             sample = {"error": type(error).__name__}
+        if session["live"] != session["appid"] and sample.get("names"):
+            # Under a shortcut there may only be its launcher, and `names` is taken as proof that the game itself ran.
+            sample = {**sample, "names": [], "shortcut_names": sample["names"]}
         return {"at": label} | sample
 
     def _sample(self, session, delay):
@@ -155,9 +224,18 @@ class GameSessions:
             session["probes"].append(self._probe_at(session, "finish"))
         try:
             runtime = self._runtime(session["appid"])
+            # A queued finish can run after the same game has already relaunched.
+            last = runtime.get("last_run") or {}
+            updated = last.get("updated_unix_ms")
+            if (last.get("writer_lock") == "released" and type(updated) in (float, int)
+                    and session["start_ms"] <= updated < session["end_ms"]):
+                runtime = {**runtime, "last_run": {**last, "this_session": True}}
         except Exception as error:  # noqa: BLE001
             runtime = {"error": type(error).__name__}
-        self._emit(self._record(session, runtime))
+        record = self._record(session, runtime)
+        self._emit(record)
+        if session["signal"] and (signal := runtime_signal(record)):
+            session["signal"](signal)
 
     def _record(self, session, runtime):
         seconds = round(session["ended"] - session["started"], 1)
@@ -175,7 +253,7 @@ class GameSessions:
             try:
                 record["lsfg_log"] = (
                     {"status": "not_collected_on_unload"} if session["ended_by"] == "plugin_unload"
-                    else self._log_window(session["appid"], session["log_start"], session["log_end"])
+                    else self._log_window(session["live"], session["log_start"], session["log_end"])
                 )
             except Exception as error:  # noqa: BLE001
                 record["lsfg_log"] = {"status": "error:" + type(error).__name__}

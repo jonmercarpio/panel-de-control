@@ -6,9 +6,14 @@ on:
     paths:
       - "src/themes/**"
       - "src/windowsThemeHost/**"
+      - "src/hud/**"
+      - "src/mangohud/**"
+      - "src/components/editor/**"
       - ".github/workflows/windows-ci.yml"
       - "windows/**"
       - "shared/fixtures/**"
+      - "shared/contracts/analytics/**"
+      - "shared/contracts/hud/**"
       - "shared/devices/**"
       - "shared/upscalers/**"
       - "py_modules/upscalers/recipes_wiki.json"
@@ -18,9 +23,14 @@ on:
     paths:
       - "src/themes/**"
       - "src/windowsThemeHost/**"
+      - "src/hud/**"
+      - "src/mangohud/**"
+      - "src/components/editor/**"
       - ".github/workflows/windows-ci.yml"
       - "windows/**"
       - "shared/fixtures/**"
+      - "shared/contracts/analytics/**"
+      - "shared/contracts/hud/**"
       - "shared/devices/**"
       - "shared/upscalers/**"
       - "py_modules/upscalers/recipes_wiki.json"
@@ -61,7 +71,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-theme-host
-          path: dist/windows/steam-theme-host.js
+          path: |
+            dist/windows/steam-theme-host.js
+            dist/windows/hud.html
           if-no-files-found: error
 
   core-tests:
@@ -167,7 +179,11 @@ jobs:
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
+          PROJECT_TOKEN: ${{ secrets.PDC_POSTHOG_PROJECT_TOKEN }}
         run: |
+          if ($env:PROJECT_TOKEN -cnotmatch '^phc_[a-zA-Z0-9_-]+$') { throw 'Missing project token' }
+          $client = 'windows/src/PanelDeControl.Hardware/ProductAnalytics.cs'
+          (Get-Content -Raw $client).Replace('__PDC_PROJECT_TOKEN__', $env:PROJECT_TOKEN) | Set-Content -NoNewline $client
           if ($env:RELEASE_TAG -notmatch '(\d+)\.(\d+)\.(\d+)$') { throw "Unexpected release tag $env:RELEASE_TAG" }
           $version = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
           $manifest = 'windows/src/PanelDeControl.GameBar/Package.appxmanifest'
@@ -271,6 +287,7 @@ jobs:
             Copy-Item -Destination (Join-Path $payload 'Dependencies')
           Copy-Item -Path artifacts/service/* -Destination (Join-Path $payload 'service') -Recurse
           Copy-Item -Path windows/installer/PanelDeControl.cer -Destination $payload
+          & windows/installer/fetch-pawnio.ps1 -Payload $payload
           if (-not (Test-Path (Join-Path $payload 'service/PanelDeControl.Service.exe'))) { throw 'The service artifact has no PanelDeControl.Service.exe' }
           Get-ChildItem -Recurse $payload | Select-Object -ExpandProperty FullName
       - name: Build the installer

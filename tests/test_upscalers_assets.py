@@ -272,7 +272,8 @@ def test_a_tarball_that_leaves_its_folder_is_rejected(tmp_path, name):
 def test_lossless_installs_over_an_unpack_that_only_peeled_the_compression(tmp_path, monkeypatch):
     from upscalers import catalog, lsfg
     from upscalers.service import UpscalerService
-    asset, payload = _tarball(tmp_path, {name: name.encode() for name in lsfg.LAYER_FILES})
+    asset, payload = _tarball(tmp_path, {name: b'{"layer": {"library_path": "../../../lib/liblsfg-vk-layer.so"}}' if name.endswith('.json') else name.encode()
+                                         for name in lsfg.LAYER_FILES})
     asset = Asset(catalog.LSFG_ARCHIVE, asset.filename, asset.sha256, asset.size, asset.urls, archive=True)
     monkeypatch.setitem(catalog.ASSETS, catalog.LSFG_ARCHIVE, asset)
     (tmp_path / "home").mkdir()
@@ -304,3 +305,57 @@ def test_archive_retries_when_extractor_reports_success_without_files(tmp_path, 
     monkeypatch.setattr(assets.subprocess, "run", run)
     unpacked = cache.ensure(asset, lambda _: None, lambda: False)
     assert (unpacked / "engine.txt").read_bytes() == b"probe"
+
+
+def test_repair_missing_archive_members_keeps_existing_readers_and_extracts_once(tmp_path, monkeypatch):
+    asset, payload = _tarball(tmp_path, {"winmm.dll": b"loader", "sub/second.dll": b"second", "other.dll": b"upstream"})
+    cache = AssetCache(tmp_path / "cache")
+    archive = cache.file(asset)
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(payload)
+    unpacked = cache.unpacked(asset)
+    unpacked.mkdir()
+    (unpacked / ".complete").write_text(asset.sha256)
+    other = unpacked / "other.dll"
+    other.write_bytes(b"reader content")
+    member_names = {"winmm.dll", "sub/second.dll"}
+    original_unpack = cache._unpack
+    extractions = []
+
+    def unpack(asset, destination=None):
+        assert other.read_bytes() == b"reader content"
+        extractions.append(destination)
+        original_unpack(asset, destination)
+
+    monkeypatch.setattr(cache, "_unpack", unpack)
+    with other.open("rb") as reader:
+        cache.repair_missing_members(asset, member_names, lambda: False)
+        assert reader.read() == b"reader content"
+    cache.repair_missing_members(asset, member_names, lambda: False)
+    assert len(extractions) == 1 and extractions[0] != unpacked
+    assert other.read_bytes() == b"reader content"
+    assert (unpacked / "winmm.dll").read_bytes() == b"loader"
+    assert (unpacked / "sub/second.dll").read_bytes() == b"second"
+
+
+@pytest.mark.parametrize("race", ["link", "file"])
+def test_repair_refuses_a_destination_changed_during_extraction(tmp_path, monkeypatch, race):
+    asset, payload = _tarball(tmp_path, {"sub/loader.dll": b"loader"})
+    cache = AssetCache(tmp_path / "cache")
+    root = cache.unpacked(asset)
+    root.mkdir(parents=True)
+    cache.file(asset).write_bytes(payload)
+    unpack = cache._unpack
+
+    def replace_destination(asset, destination):
+        unpack(asset, destination)
+        if race == "link":
+            (root / "sub").symlink_to(tmp_path)
+        else:
+            (root / "sub").mkdir()
+            (root / "sub/loader.dll").write_bytes(b"other")
+
+    monkeypatch.setattr(cache, "_unpack", replace_destination)
+    with pytest.raises(AssetError, match="unsafe_archive"):
+        cache.repair_missing_members(asset, {"sub/loader.dll"}, lambda: False)
+    assert not (tmp_path / "loader.dll").exists()

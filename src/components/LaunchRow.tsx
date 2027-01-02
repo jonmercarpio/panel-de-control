@@ -7,7 +7,7 @@ import { theme } from "../theme";
 import { themeSizeOverride } from "../system/themeTokens";
 import { ValuePills } from "./LaunchPills";
 import { LaunchEditor } from "../launch/useLaunchEditor";
-import { LaunchTools, Pill, isPillAvailable, pillLabel, pillDesc, pillHelp, selectionForPill } from "../launch/catalog";
+import { LaunchTools, Pill, freeTextValue, isPillAvailable, pillLabel, pillDesc, pillHelp, selectionForPill } from "../launch/catalog";
 import { GpuGen } from "../launch/proton";
 
 /** A round on/off switch matching the section's visual language. */
@@ -15,8 +15,8 @@ const RowSwitch: FC<{ label: string; active: boolean; disabled?: boolean; onTogg
   const track = disabled ? "rgba(255,255,255,0.12)" : active ? theme.color.accent : "rgba(255,255,255,0.14)";
   const knob = active && !disabled ? theme.color.onAccent : "rgba(255,255,255,0.55)";
   const body = (
-    <div style={{ width: 38, height: 22, borderRadius: 20, background: track, position: "relative", flexShrink: 0 }}>
-      <div style={{ position: "absolute", top: 2, [active ? "right" : "left"]: 2, width: 18, height: 18, borderRadius: "50%", background: knob }} />
+    <div style={{ width: 38, height: 22, borderRadius: theme.shape.chip, background: track, position: "relative", flexShrink: 0 }}>
+      <div style={{ position: "absolute", top: 2, [active ? "right" : "left"]: 2, width: 18, height: 18, borderRadius: theme.shape.round, background: knob }} />
     </div>
   );
   if (disabled) return body;
@@ -34,7 +34,7 @@ const Badge: FC<{ text: string; accent?: boolean }> = ({ text, accent }) => (
       color: accent ? theme.color.onAccent : theme.color.textMuted,
       background: accent ? theme.color.accent : "transparent",
       boxShadow: accent ? "none" : `inset 0 0 0 1px ${theme.color.hairline}`,
-      borderRadius: 10,
+      borderRadius: theme.shape.chip,
       padding: "1px 6px",
     }}
   >
@@ -98,10 +98,13 @@ export const LaunchRow: FC<{ pill: Pill; ed: LaunchEditor; tools: LaunchTools; g
       {isText && (
         <div style={{ marginTop: theme.space.sm, marginLeft: 20 }}>
           <TextField
-            value={typeof sel === "string" ? sel : ""}
+            value={typeof sel === "string" ? freeTextValue(sel) : ""}
             onChange={(e) => ed.set(pill.id, e.target.value || null)}
             placeholder={pill.placeholderKey ? t(pill.placeholderKey) : ""}
           />
+          {ed.invalid && (
+            <div role="alert" style={{ fontSize: theme.font.caption, color: theme.color.warn, lineHeight: 1.4, marginTop: theme.space.xs }}>{t("params.invalidText")}</div>
+          )}
         </div>
       )}
 

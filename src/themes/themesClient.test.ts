@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest";
+import { applyAnalyticsPreference, startProductAnalytics } from "../system/productAnalytics";
 
 import { ThemeActivationError, ThemeActivator, type ThemeActivationAdapter } from "./activation";
 import { CssLoaderOperationError, type CssLoaderReadySnapshot } from "./cssLoaderAdapter";
@@ -71,6 +72,22 @@ function dependencies(overrides: Partial<ThemesDependencies> = {}): ThemesDepend
 }
 
 describe("ThemesClient", () => {
+  it("does not attribute a pending download or its result to a later opt-in", async () => {
+    const client = new ThemesClient(dependencies());
+    await client.refresh();
+    vi.useFakeTimers();
+    const send = vi.fn(async () => "queued" as const);
+    const stop = startProductAnalytics(async () => true, send);
+    try {
+      await Promise.resolve();
+      const installing = client.install(RELEASE.catalogId);
+      applyAnalyticsPreference(false);
+      applyAnalyticsPreference(true);
+      expect(await installing).toBe(true);
+      await vi.advanceTimersByTimeAsync(16000);
+      expect(send).not.toHaveBeenCalled();
+    } finally { stop(); vi.useRealTimers(); }
+  });
   it("turns off a keyboard theme a runtime replaced, even one Panel does not publish, and answers false without a writer", async () => {
     const keyboard = { ...INSTALLED_THEME, id: "Keyboard", name: "Keyboard", displayName: "Keyboard" };
     const winner = { ...INSTALLED_THEME, id: "Winner", name: "Winner", displayName: "Winner" };
@@ -798,6 +815,53 @@ describe("ThemesClient", () => {
       message: "CSS Loader did not register Example Theme v1.2.3",
     });
     expect(client.getSnapshot().errorCode).toBe("verification_failed");
+  });
+
+  it("keeps the reason of a failed operation through the periodic refresh, then lets it go", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const reportFailure = vi.fn();
+    const deps = dependencies({ reportFailure });
+    deps.adapter.reloadTheme = vi.fn(async () => { throw new Error("reload failed"); });
+    const client = new ThemesClient(deps);
+    await client.refresh();
+    await client.install("example-theme", { version: "1.2.3" });
+    now.mockReturnValue(1_010_000);
+    await client.refresh();
+    expect(client.getSnapshot()).toMatchObject({ error: "reload failed", errorCode: "unknown" });
+
+    await client.install("example-theme", { version: "1.2.3" });
+    expect(reportFailure).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(1_080_000);
+    await client.refresh();
+    expect(client.getSnapshot()).toMatchObject({ error: null, errorCode: null });
+    now.mockRestore();
+  });
+
+  it("lets go of a refresh error that replaced the operation's as soon as a refresh works", async () => {
+    const deps = dependencies();
+    const client = new ThemesClient(deps);
+    await client.refresh();
+    deps.adapter.reloadTheme = vi.fn(async () => { throw new Error("reload failed"); });
+    await client.install("example-theme", { version: "1.2.3" });
+    const working = deps.adapter.inspect;
+    deps.adapter.inspect = vi.fn(async () => { throw new Error("refresh failed"); });
+    await client.refresh();
+    expect(client.getSnapshot().error).not.toBe("reload failed");
+    deps.adapter.inspect = working;
+    await client.refresh();
+    expect(client.getSnapshot()).toMatchObject({ error: null, errorCode: null });
+  });
+
+  it("says which theme a failed operation was for, and no theme once a refresh error replaces it", async () => {
+    const deps = dependencies();
+    const client = new ThemesClient(deps);
+    await client.refresh();
+    deps.adapter.reloadTheme = vi.fn(async () => { throw new Error("reload failed"); });
+    await client.install("example-theme", { version: "1.2.3" });
+    expect(client.getSnapshot().errorThemeId).toBe("example-theme");
+    deps.adapter.inspect = vi.fn(async () => { throw new Error("refresh failed"); });
+    await client.refresh();
+    expect(client.getSnapshot().errorThemeId).toBeNull();
   });
 
   it("keeps working when failure reporting itself fails", async () => {

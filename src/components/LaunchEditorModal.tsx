@@ -12,6 +12,9 @@ import { useI18n } from "../i18n";
 import { theme } from "../theme";
 import { recordUiEvent } from "../system/uiEvents";
 import { Loading } from "./Loading";
+import { NoticeRow } from "./NoticeRow";
+import { getHudRuntime } from "../hud/ui/useHudRuntime";
+import { steamOverlay } from "../mangohud/steamOverlay";
 import { LaunchRow, UnavailableFsrRow } from "./LaunchRow";
 import { LaunchPreview } from "./LaunchPreview";
 import { GameCover } from "./GameCover";
@@ -24,9 +27,15 @@ import { useLaunchEditor } from "../launch/useLaunchEditor";
 import { useCustomVars } from "../launch/useCustomVars";
 import { CATALOG, SUBGROUP_ORDER, Pill, Section, frequentPills, recommendedPills, ownedTokens, pillVisible, selectionForPill } from "../launch/catalog";
 import { customPillVisible } from "../launch/customVars";
+import { unreadableCause } from "../launch/compose";
 import { GpuGen } from "../launch/proton";
 import { useProtonCapabilities } from "../launch/useProtonCapabilities";
 import { fsrUnavailableReason } from "../launch/fsrAvailability";
+
+function hasPerformanceHud(): boolean {
+  const settings = getHudRuntime()?.snapshot().state?.settings;
+  return (settings?.mode === "v2" && settings.enabled) || steamOverlay.diagnostics().master_enabled === true;
+}
 
 // Icon per sub-group heading so each group is scannable at a glance.
 const SUBGROUP_ICONS: Record<string, ReactNode> = {
@@ -153,7 +162,7 @@ const LaunchEditorBody: FC<{ game: GameEntry }> = ({ game }) => {
     : custom.pills.filter((pill) => customPillVisible(pill, ed.selections[pill.id])).length;
   useEffect(() => {
     recordUiEvent("launch", "editor_state", {
-      state: editorState, custom_state: customState, custom_count: customCount, advanced_open: advancedOpen,
+      state: editorState, ...(editorState === "malformed" ? { cause: unreadableCause(ed.raw, game.isNonSteam ? undefined : String(game.liveAppid)), repairable: ed.repaired !== null } : {}), custom_state: customState, custom_count: customCount, advanced_open: advancedOpen,
     }, editorState !== "error" && customState !== "error");
   }, [editorState, customState, customCount, advancedOpen]);
 
@@ -195,22 +204,23 @@ const LaunchEditorBody: FC<{ game: GameEntry }> = ({ game }) => {
       )}
 
       {ed.error ? (
-        <div style={{ fontSize: theme.font.caption, color: theme.color.warn, display: "flex", gap: 6, alignItems: "flex-start" }}>
-          <LuTriangleAlert size={14} style={{ marginTop: 1, flexShrink: 0 }} />
-          <span>{t("params.readError")}</span>
-        </div>
+        <NoticeRow tone="warn">{t("params.readError")}</NoticeRow>
       ) : ed.loading || tools === null || (custom.vars === null && !custom.error) ? (
         <Loading />
       ) : ed.malformed ? (
-        <div>
-          <div style={{ fontSize: theme.font.caption, color: theme.color.warn, display: "flex", gap: 6, alignItems: "flex-start", marginBottom: theme.space.sm }}>
-            <LuTriangleAlert size={14} style={{ marginTop: 1, flexShrink: 0 }} />
-            <span>{t("params.malformed")}</span>
-          </div>
+        <>
+          {ed.repaired === null && <NoticeRow tone="warn">{t("params.malformed")}</NoticeRow>}
           <div style={{ ...theme.card, padding: theme.space.md, fontFamily: "monospace", fontSize: theme.font.caption, lineHeight: 1.7, wordBreak: "break-all", color: theme.color.textMuted }}>
             {ed.raw}
           </div>
-        </div>
+          {ed.repaired !== null && (
+            <NoticeRow action={{ label: t("params.repair"), onPress: ed.repair }}>
+              {t("params.repair.desc")}
+              <span style={{ display: "block", marginTop: theme.space.xs, fontFamily: "monospace", wordBreak: "break-all" }}>{ed.repaired || "—"}</span>
+            </NoticeRow>
+          )}
+          {ed.status === "error" && <NoticeRow tone="warn">{t("params.saveError")}</NoticeRow>}
+        </>
       ) : (
         <>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -223,6 +233,12 @@ const LaunchEditorBody: FC<{ game: GameEntry }> = ({ game }) => {
               </div>
             )}
           </div>
+
+          {ed.selections.mangohud === true && hasPerformanceHud() && (
+            <NoticeRow action={{ label: t("params.removeMangoHud"), onPress: () => ed.set("mangohud", false) }}>
+              {t("params.duplicateHud")}
+            </NoticeRow>
+          )}
 
           {frequents.length > 0 && (
             <div>
@@ -267,6 +283,7 @@ const LaunchEditorBody: FC<{ game: GameEntry }> = ({ game }) => {
                 <span style={{ color: theme.color.ok }}>{t("params.saved")}</span>
               </>
             )}
+            {ed.status === null && ed.invalid && <span style={{ color: theme.color.warn }}>{t("params.invalidText")}</span>}
             {ed.status === "error" && (
               <>
                 <LuTriangleAlert size={14} color={theme.color.warn} />
@@ -288,5 +305,5 @@ const LaunchEditorModal: FC<{ game: GameEntry; closeModal?: () => void }> = ({ g
 
 /** Open the full-screen launch-options editor for a game. `onClosed` re-syncs the list. */
 export function openLaunchEditorModal(game: GameEntry, onClosed: () => void): void {
-  showModal(<LaunchEditorModal game={game} />, window, { fnOnClose: onClosed });
+  showModal(<LaunchEditorModal game={game} />, window, { fnOnClose: onClosed }, "launch_editor");
 }

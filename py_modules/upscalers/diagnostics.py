@@ -11,7 +11,7 @@ from pathlib import Path
 
 from steam_cleaner import vdf
 
-from . import catalog, games, helixsr, helixsr_fg, ini, logread, pe
+from . import catalog, games, helixsr, helixsr_fg, ini, logread, pe, proton_runtime
 from .assets import sha256
 
 INI_KEYS = (
@@ -175,7 +175,9 @@ _OWNERSHIP = ((1, "subscribed"), (2, "free_license"), (4, "region_restricted"), 
 def steam_facts(facts: dict) -> dict:
     """What Steam said live about one game; launch options keep only their technical parts."""
     flags = facts.get("ownership_flags")
+    priority = facts.get("compat_priority")
     result = {
+        **({"compat_priority": priority} if type(priority) is int and 0 <= priority <= 255 else {}),
         "ownership": [name for bit, name in _OWNERSHIP if isinstance(flags, int) and not isinstance(flags, bool) and flags & bit],
         "owned_by_user": facts.get("owned_by_user") if isinstance(facts.get("owned_by_user"), bool) else None,
         "free": facts.get("free") if isinstance(facts.get("free"), bool) else None,
@@ -315,6 +317,15 @@ def _snapshot(install, excerpt: bool = False) -> dict:
         applied["advanced"] = [ini_request(path, key, value) for key, value in list(install.get("edited", {}).items())[:40]]
     applied["recipe_dependencies"] = [value for value in install.get("recipe_dependencies", [])[:16]
                                       if isinstance(value, str) and re.fullmatch(r"[a-z0-9-]{1,80}", value)]
+    if "mhw-fsr" in applied["recipe_dependencies"] and install.get("target"):
+        graphics = Path(install["target"]) / "graphics_option.ini"
+        keys = ("GraphicsOption.DirectX12Enable", "GraphicsOption.NVIDIA DLSS",
+                "GraphicsOption.ResolutionScaling", "GraphicsOption.FidelityFX CAS")
+        try:
+            if not graphics.is_symlink() and graphics.is_file() and graphics.stat().st_size <= 1024 * 1024:
+                applied["mhw_graphics"] = fields(ini_values(graphics, keys), keys)
+        except OSError:
+            applied["mhw_graphics"] = None
     applied["native_dlls"] = [str(value)[:80] for value in install.get("native_dlls", [])[:16]]
     engine = install.get("engine", "optiscaler")
     if engine == "helixsr":
@@ -351,7 +362,7 @@ def ini_values(path: Path, extra=None) -> dict:
     """Panel's reported OptiScaler.ini keys (plus the user's own edited ones) as they stand in the file."""
     keys = {*INI_KEYS, *(k for k in (extra or {}) if isinstance(k, str))}
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return {"missing": True}
     values, section = {}, ""
@@ -460,9 +471,11 @@ _LAUNCH_WRAPPERS = {'mako': 'mako', 'mako-run': 'mako', 'mako-launch': 'mako', '
 
 
 _LAUNCH_FG_ENV = {
-    'ENABLE_GAMESCOPE_WSI': 'switch', 'DISABLE_LSFGVK': 'switch',
+    'ENABLE_GAMESCOPE_WSI': 'switch', 'DISABLE_LSFGVK': 'switch', 'DISABLE_LSFG': 'switch', 'PDC_LOSSLESS': 'switch', 'DXVK_HDR': 'switch', 'PROTON_ENABLE_HDR': 'switch',
+    'VK_LOADER_LAYERS_ENABLE': 'switch', 'MESA_VK_WSI_PRESENT_MODE': 'switch', 'force_vk_vendor': 'switch',
     'LSFGVK_PROFILE': 'profile', 'MAKO_PROFILE': 'profile',
     'LSFGVK_CONFIG': 'path', 'MAKO_CONFIG': 'path', 'MAKO_LAUNCH_CONFIG': 'path',
+    'ENABLE_VKBASALT': 'switch', 'VKBASALT_CONFIG_FILE': 'path', 'VKBASALT_CONFIG_RELOAD': 'switch',
 }
 
 
@@ -470,7 +483,7 @@ _GE_PROTON_UPGRADES = {'PROTON_FSR4_UPGRADE', 'PROTON_MLFG_UPGRADE', 'PROTON_STR
 
 
 def launch_diagnostics(value) -> dict:
-    result = {'command_placeholder': False, 'render_flags': [], 'wrappers': [],
+    result = {'command_placeholder': False, 'command_first': False, 'render_flags': [], 'wrappers': [],
               'dll_overrides': [], 'omitted_count': 0, 'reshade_redirected': False, 'framegen_env': {}}
     if not isinstance(value, str):
         return result
@@ -479,6 +492,7 @@ def launch_diagnostics(value) -> dict:
     except ValueError:
         result['omitted_count'] = 1
         return result
+    result['command_first'] = tokens[:1] == ['%command%']
     for token in tokens:
         name, assignment, assigned = token.partition('=')
         if assignment and name in _GE_PROTON_UPGRADES:
@@ -587,6 +601,9 @@ def _steam_config(home: str, appid: str) -> dict:
                     result["launch_diagnostics"] = launch_diagnostics(app["launchoptions"])
             except (OSError, ValueError, AttributeError):
                 continue
+    shortcut = games.shortcut_launch_options(home, appid)
+    if shortcut is not None:
+        result["launch_diagnostics"] = launch_diagnostics(shortcut)
     return result
 
 
@@ -923,14 +940,17 @@ def game_files(installed, analysis: dict, owned: list[str]) -> dict:
 
 
 def proton_prefix(home: str, appid: str) -> dict:
-    """The Proton that last ran this game's prefix, as the prefix itself records it."""
+    """Prefix format plus the currently installed runtime at its last recorded location."""
     for library in games.library_paths(home):
         compat = library / "steamapps/compatdata" / str(appid)
         try:
             version = (compat / "version").read_text(encoding="utf-8", errors="replace").strip().splitlines()[0][:60]
         except (OSError, IndexError):
             continue
-        return {"present": (compat / "pfx").is_dir(), "last_proton": version}
+        result = {"present": (compat / "pfx").is_dir(), "last_proton": version}
+        if runtime := proton_runtime.from_prefix(compat):
+            result["runtime"] = runtime
+        return result
     return {"present": False}
 
 
@@ -942,6 +962,7 @@ def windows_components(record) -> dict | None:
                  **({"detail": str(item["detail"])[:300]} if item.get("detail") else {})}
                 for item in record.get("attempts", [])[:8] if isinstance(item, dict)]
     return {"at": record.get("at"), "error": str(record["error"])[:40] if record.get("error") else None, "attempts": attempts,
+            **({"game_entry_restored": True} if record.get("game_entry_restored") is True else {}),
             **({"detail": str(record["detail"])[:300]} if record.get("detail") else {}),
             **({"msvcp140": str(record["msvcp140"])[:40]} if record.get("msvcp140") else {})}
 
@@ -964,6 +985,54 @@ def _entries(folder: Path, limit: int) -> list[Path]:
             return [Path(entry.path) for _, entry in zip(range(limit), found)]
     except OSError:
         return []
+
+
+def rockstar_launcher(user: Path | None) -> dict | None:
+    """Keep only the last launch milestone. The raw log contains account and launch credentials."""
+    if user is None:
+        return None
+    log = user / "Documents/Rockstar Games/Launcher/launcher.log"
+    try:
+        if not log.is_file() or log.is_symlink() or not log.resolve().is_relative_to(user.resolve()):
+            return None
+        with log.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            stream.seek(max(0, stat.st_size - 65536))
+            lines = stream.read(65536).splitlines()
+    except (OSError, RuntimeError):
+        return None
+    stages = {
+        b"Game launch thread: started": "starting",
+        b"Phase One: Setup": "setup",
+        b"Phase Two: Launch Executable": "launching",
+        b"Phase Three: Find Game Window": "waiting_for_window",
+        b"Phase Four: Game Window Active": "window_active",
+    }
+    for line in reversed(lines):
+        if stage := stages.get(line.partition(b"[gamelaunch] ")[2]):
+            return {"stage": stage, "modified": stat.st_mtime}
+    return {"stage": "unknown", "modified": stat.st_mtime}
+
+
+def rockstar_crash(user: Path | None) -> dict | None:
+    """When the game last crashed and how often. The dump itself holds process memory and is never read."""
+    if user is None:
+        return None
+    reports = user / "AppData/Local/Rockstar Games/Red Dead Redemption 2/CrashLogs/reports"
+    stamps = []
+    try:
+        if not reports.resolve().is_relative_to(user.resolve()):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    for dump in _entries(reports, 256):
+        try:
+            if dump.suffix == ".dmp" and not dump.is_symlink():
+                stamps.append(dump.stat().st_mtime)
+        except OSError:
+            continue
+    recent = [stamp for stamp in stamps if time.time() - stamp <= _CRASH_MAX_AGE_S]
+    return {"at": round(max(recent)), "recent": len(recent)} if recent else None
 
 
 def game_crash(home: str, appid: str) -> dict | None:

@@ -91,6 +91,19 @@ describe("add next to the selection", () => {
 });
 
 describe("template style", () => {
+  it("keeps a free tape at its chosen size when borrowing a different shape's look", () => {
+    const layout = addPiece(free(), { kind: "metric", metric: "cpu_temp", shape: "tape" }).layout;
+    const tape = layout.pieces[0];
+    tape.y = 0.65;
+    tape.style.size = 3;
+    for (const id of ["esencial", "fosforo"] as const) {
+      const styled = applyTemplateStyle(layout, id).pieces[0];
+      expect(styled.style.size).toBe(3);
+      expect(styled.y).toBe(0.65);
+      expect(styled.style.font).toBe(GALLERY[id].pieces[0].style.font);
+    }
+  });
+
   it("restyles every piece and keeps metrics, shapes and positions", () => {
     const before = stack();
     const after = applyTemplateStyle(before, "horizonte");
@@ -237,6 +250,12 @@ describe("piece details", () => {
     expect(next.pieces[0].style.colorRule).toBeUndefined();
     expect(base.pieces[0].style.colorRule).toBeDefined();
     expect(setMetric(base, "fps", "fps")).toBe(base);
+  });
+
+  it("does not substitute CPU load for a temperature chosen in the editor", () => {
+    const changed = setMetric(GALLERY.estado, "power", "battery_temp");
+    expect(metricsOf(changed, { battery_temp: false })).not.toContain("cpu_load");
+    expect(metricsOf(GALLERY.estado, { power: false })).toContain("cpu_load");
   });
 
   it("names a metric or goes back to its own name", () => {

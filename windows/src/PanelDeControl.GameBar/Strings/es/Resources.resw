@@ -393,6 +393,10 @@
   <data name="BlockControllerSettingsDesc" xml:space="preserve"><value>Sensibilidad, zonas muertas y vibración.</value></data>
   <data name="BlockMagicModulesTitle" xml:space="preserve"><value>Magic Modules</value></data>
   <data name="BlockMagicModulesDesc" xml:space="preserve"><value>Módulos intercambiables de AYANEO.</value></data>
+  <data name="HudToggle.AutomationProperties.Name" xml:space="preserve"><value>Mostrar el HUD en juego</value></data>
+  <data name="HudEdit.Content" xml:space="preserve"><value>Abrir el editor del HUD</value></data>
+  <data name="HudUnavailable" xml:space="preserve"><value>El HUD no está disponible.</value></data>
+  <data name="HudCommandFailed" xml:space="preserve"><value>No se pudo completar la acción del HUD.</value></data>
   <data name="BlockHudOverlayTitle" xml:space="preserve"><value>HUD en juego</value></data>
   <data name="BlockHudOverlayDesc" xml:space="preserve"><value>FPS, temperaturas y consumo encima del juego.</value></data>
   <data name="BlockLaunchOptionsTitle" xml:space="preserve"><value>Parámetros de lanzamiento</value></data>
@@ -467,7 +471,7 @@
   <data name="ThemesEarlyAvailable" xml:space="preserve"><value>Early {0}</value></data>
   <data name="ThemesPickerUnavailable" xml:space="preserve"><value>no se pudo abrir el selector de archivos; también se abre desde Panel de Control en Inicio</value></data>
   <data name="ThemesStateRuntimeConflict" xml:space="preserve"><value>con otro tema activo no hay animaciones; hay que apagar uno</value></data>
-  <data name="ThemesKeyboardsHeading" xml:space="preserve"><value>Teclados</value></data>
+  <data name="ThemesKeyboardsHeading" xml:space="preserve"><value>Teclado de Steam</value></data>
   <data name="ThemesErrorEarlyUnpublished" xml:space="preserve"><value>ese zip no es una early publicada de este tema</value></data>
   <data name="ThemesGroup_appearance" xml:space="preserve"><value>Apariencia</value></data>
   <data name="ThemesGroup_grid" xml:space="preserve"><value>Parrilla</value></data>
@@ -503,6 +507,42 @@
   <data name="EarlyBadge" xml:space="preserve"><value>Early</value></data>
   <data name="ThemesRemove" xml:space="preserve"><value>Eliminar tema</value></data>
   <data name="ThemesRemoving" xml:space="preserve"><value>Eliminando…</value></data>
+  <data name="ThemesNeedsPanel" xml:space="preserve"><value>La versión publicada necesita una versión más reciente de Panel de Control.</value></data>
+  <data name="ThemesChannelTitle" xml:space="preserve"><value>Versiones</value></data>
+  <data name="ThemesChannelStable" xml:space="preserve"><value>Estable</value></data>
+  <data name="ThemesChannelEarly" xml:space="preserve"><value>Early</value></data>
+  <data name="ThemesChannelDesc" xml:space="preserve"><value>Early trae antes las novedades. Para mecenas en Patreon.</value></data>
+  <data name="ThemesChannelLinked" xml:space="preserve"><value>Patreon vinculado</value></data>
+  <data name="ThemesChannelUnlink" xml:space="preserve"><value>Desvincular</value></data>
+  <data name="ThemesChannelReturnTitle" xml:space="preserve"><value>¿Volver a la versión estable?</value></data>
+  <data name="ThemesChannelReturnDesc" xml:space="preserve"><value>Dejarás de tener las novedades de Early.</value></data>
+  <data name="ThemesChannelReturnOk" xml:space="preserve"><value>Volver a Estable</value></data>
+  <data name="ThemesChannelReturnCancel" xml:space="preserve"><value>Seguir en Early</value></data>
+  <data name="ThemesChannelReturnReady" xml:space="preserve"><value>Tienes instalada una versión más nueva que la estable.</value></data>
+  <data name="ThemesHoldTitle" xml:space="preserve"><value>Este tema está apagado</value></data>
+  <data name="ThemesHoldNoAccess" xml:space="preserve"><value>Tu acceso a esta versión Early ya no está activo. El tema sigue instalado.</value></data>
+  <data name="ThemesHoldLink" xml:space="preserve"><value>Vincula tu Patreon para volver a usar esta versión Early.</value></data>
+  <data name="ThemesHoldKept" xml:space="preserve"><value>Puedes volver a instalar la versión Early que ya tenías.</value></data>
+  <data name="ThemesHoldInstall" xml:space="preserve"><value>Instalar tu versión {0}</value></data>
+  <data name="ThemesConnectTitle" xml:space="preserve"><value>Vincula tu Patreon</value></data>
+  <data name="ThemesConnectStepScan" xml:space="preserve"><value>Escanea el QR con el móvil</value></data>
+  <data name="ThemesConnectStepCode" xml:space="preserve"><value>Comprueba que ves este código</value></data>
+  <data name="ThemesConnectStepLogin" xml:space="preserve"><value>Entra con tu cuenta de Patreon</value></data>
+  <data name="ThemesConnectWaiting" xml:space="preserve"><value>Esperando al móvil, quedan {0}</value></data>
+  <data name="ThemesConnectStarting" xml:space="preserve"><value>Preparando el código…</value></data>
+  <data name="ThemesConnectAgain" xml:space="preserve"><value>Crear otro código</value></data>
+  <data name="ThemesConnectRetry" xml:space="preserve"><value>Volver a comprobar</value></data>
+  <data name="ThemesConnectClose" xml:space="preserve"><value>Cerrar</value></data>
+  <data name="ThemesConnectStay" xml:space="preserve"><value>Seguir en Estable</value></data>
+  <data name="ThemesConnectExpired" xml:space="preserve"><value>El código ya no sirve. Crea otro para seguir.</value></data>
+  <data name="ThemesConnectDenied" xml:space="preserve"><value>Se ha cancelado desde el móvil.</value></data>
+  <data name="ThemesConnectOffline" xml:space="preserve"><value>No hay conexión. Inténtalo de nuevo cuando vuelva.</value></data>
+  <data name="ThemesConnectUnavailable" xml:space="preserve"><value>El servicio no responde ahora mismo. Inténtalo en unos minutos.</value></data>
+  <data name="ThemesConnectUnverified" xml:space="preserve"><value>Patreon no responde y no puedo comprobar tu acceso. Inténtalo en unos minutos.</value></data>
+  <data name="ThemesConnectDailyLimit" xml:space="preserve"><value>Se ha llegado al límite de hoy. Vuelve a intentarlo mañana.</value></data>
+  <data name="ThemesConnectNoAccessTitle" xml:space="preserve"><value>Tu Patreon no incluye Early</value></data>
+  <data name="ThemesConnectNoAccessDesc" xml:space="preserve"><value>La cuenta está vinculada, pero su nivel no incluye estas versiones. Puedes elegir otro en patreon.com/hooandee y volver a comprobar.</value></data>
+  <data name="ThemesErrorRelink" xml:space="preserve"><value>Tu Patreon ya no está vinculado. Vuelve a elegir Early para vincularlo.</value></data>
   <data name="ThemesRemoveTitle" xml:space="preserve"><value>¿Eliminar {0}?</value></data>
   <data name="ThemesRemoveDescription" xml:space="preserve"><value>Se borrarán sus archivos y sus ajustes. Se podrá volver a instalar más tarde.</value></data>
   <data name="ThemesRemoveConfirm" xml:space="preserve"><value>Eliminar</value></data>
@@ -693,9 +733,39 @@
   <data name="UpscalersModNamed" xml:space="preserve"><value>Mod {0}</value></data>
   <data name="UpscalersModRequired" xml:space="preserve"><value>Obligatorio para escalar</value></data>
   <data name="UpscalersModStateReady" xml:space="preserve"><value>Listo</value></data>
+  <data name="UpscalersSteamPending" xml:space="preserve"><value>Pendiente de Steam</value></data>
   <data name="UpscalersModStateBlocked" xml:space="preserve"><value>Bloqueado</value></data>
   <data name="UpscalersModBlockedNote" xml:space="preserve"><value>Windows Defender bloqueó o quitó un archivo del mod. Si confías en su origen, permítelo en Historial de protección y vuelve a elegir el archivo.</value></data>
   <data name="UpscalersOpenProtectionHistory" xml:space="preserve"><value>Abrir Historial de protección</value></data>
   <data name="UpscalersModStateActive" xml:space="preserve"><value>Puesto</value></data>
   <data name="UpscalersModStateRemoving" xml:space="preserve"><value>Se quita</value></data>
+  <data name="UpdateTitle" xml:space="preserve"><value>Actualizaciones</value></data>
+  <data name="UpdateVersion" xml:space="preserve"><value>Versión {0}</value></data>
+  <data name="UpdateVersionUnknown" xml:space="preserve"><value>Versión desconocida</value></data>
+  <data name="UpdateLatest" xml:space="preserve"><value>Es la última versión.</value></data>
+  <data name="UpdateAvailable" xml:space="preserve"><value>Nueva versión disponible: {0}</value></data>
+  <data name="UpdateChecking" xml:space="preserve"><value>Buscando…</value></data>
+  <data name="UpdateCheck" xml:space="preserve"><value>Buscar actualizaciones</value></data>
+  <data name="UpdateInstall" xml:space="preserve"><value>Descargar e instalar</value></data>
+  <data name="UpdateDownloading" xml:space="preserve"><value>Descargando… {0} %</value></data>
+  <data name="UpdateInstalling" xml:space="preserve"><value>Instalando. Panel de Control se cerrará y volverá a abrirse al terminar.</value></data>
+  <data name="UpdateInstalled" xml:space="preserve"><value>Actualizado desde la versión {0}.</value></data>
+  <data name="UpdateNotes" xml:space="preserve"><value>Ver novedades</value></data>
+  <data name="UpdateAuto" xml:space="preserve"><value>Buscar actualizaciones cada día</value></data>
+  <data name="UpdateErrorCheck" xml:space="preserve"><value>No se pudo comprobar. Revisa la conexión.</value></data>
+  <data name="UpdateErrorUnverified" xml:space="preserve"><value>La nueva versión aún no se puede verificar. Inténtalo más tarde.</value></data>
+  <data name="UpdateErrorDownload" xml:space="preserve"><value>No se pudo descargar. Inténtalo de nuevo.</value></data>
+  <data name="UpdateErrorMismatch" xml:space="preserve"><value>La descarga no coincidía con la versión publicada y se descartó.</value></data>
+  <data name="UpdateErrorCancelled" xml:space="preserve"><value>Instalación cancelada.</value></data>
+  <data name="UpdateErrorInstall" xml:space="preserve"><value>No se pudo instalar. Inténtalo de nuevo.</value></data>
+  <data name="UpdateErrorSave" xml:space="preserve"><value>No se pudo guardar el ajuste. Inténtalo de nuevo.</value></data>
+  <data name="UpdateNotesTitle" xml:space="preserve"><value>Novedades de la versión {0}</value></data>
+  <data name="UpdateNotesGitHub" xml:space="preserve"><value>Ver en GitHub</value></data>
+  <data name="UpdateNotesClose" xml:space="preserve"><value>Cerrar</value></data>
+  <data name="UpdateNotesEmpty" xml:space="preserve"><value>Sin notas para esta versión.</value></data>
+  <data name="BlockAnalyticsTitle" xml:space="preserve"><value>Analíticas de uso</value></data>
+  <data name="BlockAnalyticsDesc" xml:space="preserve"><value>Ayudan a mejorar Panel de Control. No se envían datos privados.</value></data>
+  <data name="AnalyticsDisable" xml:space="preserve"><value>Desactivar analíticas y guardar</value></data>
+  <data name="AnalyticsError" xml:space="preserve"><value>No se pudo guardar el cambio. Vuelve a intentarlo.</value></data>
+  <data name="AnalyticsReadError" xml:space="preserve"><value>No se pudo leer el ajuste. Vuelve a abrir Ajustes.</value></data>
 </root>

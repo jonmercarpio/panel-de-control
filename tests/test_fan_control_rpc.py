@@ -9,6 +9,7 @@ Two scenarios are tested:
   B) Fake asus backend (wraps AsusFanCurveBackend with a tmp sysfs root).
 """
 import asyncio
+import dataclasses
 import importlib
 import json
 import os
@@ -266,6 +267,12 @@ class TestFanCurveRpcNull:
         assert st["supported"] is False
         assert st["preset"] == "auto"
         assert {p["id"] for p in st["presets"]} == {"silent", "balanced", "performance"}
+
+    def test_state_reports_a_fan_table_locked_by_secure_boot(self, Plugin, monkeypatch):
+        main = importlib.import_module("main")
+        assert asyncio.run(Plugin().get_fan_curve_state())["kernel_locked"] is False
+        monkeypatch.setattr(main.legion_ec, "fan_table_locked", lambda: True)
+        assert asyncio.run(Plugin().get_fan_curve_state())["kernel_locked"] is True
 
     def test_set_preset_degrades_without_raising(self, Plugin):
         st = asyncio.run(Plugin().set_fan_preset("balanced", "global", None))
@@ -576,6 +583,28 @@ def test_disabling_experimental_keeps_control_when_release_fails(tmp_path, monke
     assert st["experimental_enabled"] is True
 
 
+def test_deck_reset_requires_spin_when_the_curve_requests_it(tmp_path, monkeypatch):
+    from fans.software_loop import SteamDeckFanBackend
+    from unittest.mock import AsyncMock
+
+    chip = tmp_path / "sys/class/hwmon/hwmon0"
+    chip.mkdir(parents=True)
+    _w(chip, "name", "steamdeck_hwmon")
+    _w(chip, "fan1_target", "0")
+    _w(chip, "fan1_input", "0")
+    backend = SteamDeckFanBackend(root=str(tmp_path), temp_fn=lambda: 54.1, jupiter_ctl=lambda _: True)
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, fan_ctrl_override=backend)()
+    asyncio.run(plugin.set_fan_preset("performance", "global", None))
+    monkeypatch.setattr(backend, "start", lambda: None)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    state = asyncio.run(plugin.reset_fan_control())
+    assert not state["reset_ok"]
+    assert state["backend_diagnostics"]["target"] > 3000
+    assert state["backend_diagnostics"]["rpm"] == 0
+    _w(chip, "fan1_input", "3400")
+    assert asyncio.run(plugin.reset_fan_control())["reset_ok"]
+
+
 def test_reset_fan_control_reports_release_success(tmp_path, monkeypatch):
     backend = _ResetBackend(release_ok=True)
     Plugin = _make_plugin_fixture(tmp_path, monkeypatch, fan_ctrl_override=backend)
@@ -820,3 +849,144 @@ def test_a_successful_ps5_release_clears_the_pending_hand_back(tmp_path, monkeyp
 
     assert plugin._settings["fan_release_pending"] is False
     assert len(released) == 1
+
+
+def test_a_curve_dropped_by_a_profile_change_is_written_again(tmp_path, monkeypatch):
+    from test_fan_control import _make_asus_chip, _r, _w
+
+    chip = _make_asus_chip(str(tmp_path / "root"))
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, AsusFanCurveBackend(str(tmp_path / "root")))()
+    asyncio.run(plugin.set_fan_preset("performance", "global"))
+    applied = []
+    reapply = plugin._reapply_fans_sync
+    monkeypatch.setattr(plugin, "_reapply_fans_sync", lambda: applied.append(1) or reapply())
+
+    plugin._restore_lost_fan_curve(now=100.0)
+    assert applied == []
+
+    # asus-wmi does this to both fans on every platform profile change.
+    for at in (200.0, 205.0, 210.0):
+        _w(chip, "pwm1_enable", "2")
+        _w(chip, "pwm2_enable", "2")
+        plugin._restore_lost_fan_curve(now=at)
+    # 205 is right after a loss at 200 and waits 10 s from there on: 210 is left for later.
+    assert len(applied) == 2
+    plugin._restore_lost_fan_curve(now=215.0)
+    assert len(applied) == 3
+    assert (_r(chip, "pwm1_enable"), _r(chip, "pwm2_enable")) == ("1", "1")
+
+    asyncio.run(plugin.set_fan_auto("global"))
+    plugin._restore_lost_fan_curve(now=5000.0)
+    assert _r(chip, "pwm1_enable") == "2"
+
+
+def test_panels_own_profile_changes_never_delay_the_curve(tmp_path, monkeypatch):
+    from tdp import profile_writes
+    from test_fan_control import _make_asus_chip, _r, _w
+
+    chip = _make_asus_chip(str(tmp_path / "root"))
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, AsusFanCurveBackend(str(tmp_path / "root")))()
+    asyncio.run(plugin.set_fan_preset("performance", "global"))
+
+    def lose(at, own):
+        _w(chip, "pwm1_enable", "2")
+        _w(chip, "pwm2_enable", "2")
+        if own:
+            profile_writes.note()
+        plugin._restore_lost_fan_curve(now=at)
+        return _r(chip, "pwm1_enable") == "1"
+
+    assert all(lose(100.0 + step, own=True) for step in range(8))
+    assert lose(109.0, own=False)
+    # Another program right after: that one does wait, and Panel's own change does not wait for it.
+    assert not lose(110.0, own=False)
+    assert lose(111.0, own=True)
+    assert not lose(112.0, own=False)
+    assert lose(114.0, own=False)
+    assert plugin._fan_curve_wait_s == 10.0
+
+
+def test_the_curve_is_back_as_soon_as_a_tdp_command_moved_the_profile(tmp_path, monkeypatch):
+    from tdp import profile_writes
+    from test_fan_control import _make_asus_chip, _r, _w
+
+    chip = _make_asus_chip(str(tmp_path / "root"))
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, AsusFanCurveBackend(str(tmp_path / "root")))()
+    asyncio.run(plugin.set_fan_preset("performance", "global"))
+
+    def command(moves_profile):
+        _w(chip, "pwm1_enable", "2")
+        if moves_profile:
+            profile_writes.note()
+        return "applied"
+
+    monkeypatch.setattr(plugin, "_run_tdp_command", command)
+    assert plugin._execute_tdp_command(True) == "applied" and _r(chip, "pwm1_enable") == "1"
+    assert plugin._execute_tdp_command(False) == "applied" and _r(chip, "pwm1_enable") == "2"
+
+
+def test_a_split_curve_that_could_not_be_recovered_is_tried_again_later(tmp_path, monkeypatch):
+    from test_fan_control import _make_asus_chip, _r, _w
+
+    chip = _make_asus_chip(str(tmp_path / "root"))
+    backend = AsusFanCurveBackend(str(tmp_path / "root"))
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, backend)()
+    plugin._init()
+    points = [[40, 45], [45, 75], [50, 105], [60, 145], [70, 185], [80, 220], [85, 245], [90, 255]]
+    monkeypatch.setattr(plugin._fan_curves, "effective", lambda _appid: {
+        "split": True, "split_preset": "custom", "points_by_channel": {"cpu": points, "gpu": points},
+    })
+    assert plugin._reapply_fans_sync()
+    _w(chip, "pwm1_enable", "2")
+    _w(chip, "pwm2_enable", "2")
+    tries = []
+    with monkeypatch.context() as failing:
+        failing.setattr(backend, "_table_matches", lambda index, _points: tries.append(index) and False)
+        for at in (100.0, 104.0, 105.0, 110.0, 115.0):
+            plugin._restore_lost_fan_curve(now=at)
+    assert len(tries) == 3  # at 100, then 5 s and 10 s later
+    assert _r(chip, "pwm1_enable") == "2"
+
+    plugin._restore_lost_fan_curve(now=135.0)
+    assert (_r(chip, "pwm1_enable"), _r(chip, "pwm2_enable")) == ("1", "1")
+    plugin._restore_lost_fan_curve(now=1000.0)
+    assert plugin._fan_curve_owed is False
+
+
+def test_the_curve_is_left_to_the_firmware_while_one_of_its_modes_is_on(tmp_path, monkeypatch):
+    from tdp import profile_writes
+    from test_fan_control import _make_asus_chip, _r, _w
+
+    chip = _make_asus_chip(str(tmp_path / "root"))
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, AsusFanCurveBackend(str(tmp_path / "root")))()
+    asyncio.run(plugin.set_fan_preset("performance", "global"))
+    plugin._device = dataclasses.replace(plugin._device, firmware_modes=True)
+    plugin._settings["firmware_mode"] = "performance"
+    _w(chip, "pwm1_enable", "2")
+    profile_writes.note()
+    plugin._restore_lost_fan_curve(now=100.0)
+    assert _r(chip, "pwm1_enable") == "2"
+
+    plugin._settings["firmware_mode"] = "custom"
+    plugin._restore_lost_fan_curve(now=101.0)
+    assert _r(chip, "pwm1_enable") == "1"
+
+
+def test_a_split_curve_refused_when_first_applied_is_tried_again(tmp_path, monkeypatch):
+    from test_fan_control import _make_asus_chip, _r
+
+    chip = _make_asus_chip(str(tmp_path / "root"))
+    backend = AsusFanCurveBackend(str(tmp_path / "root"))
+    plugin = _make_plugin_fixture(tmp_path, monkeypatch, backend)()
+    plugin._init()
+    points = [[40, 45], [45, 75], [50, 105], [60, 145], [70, 185], [80, 220], [85, 245], [90, 255]]
+    monkeypatch.setattr(plugin._fan_curves, "effective", lambda _appid: {
+        "split": True, "split_preset": "custom", "points_by_channel": {"cpu": points, "gpu": points},
+    })
+    with monkeypatch.context() as failing:
+        failing.setattr(backend, "_table_matches", lambda _index, _points: False)
+        assert not plugin._reapply_fans_sync()
+    assert _r(chip, "pwm1_enable") == "2"
+
+    plugin._restore_lost_fan_curve(now=100.0)
+    assert (_r(chip, "pwm1_enable"), _r(chip, "pwm2_enable")) == ("1", "1")

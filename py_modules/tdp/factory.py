@@ -11,12 +11,15 @@ from device_quirks import (
     legion_go_s_83l3_firmware_attr_quirks,
     legion_go_s_83n6_firmware_attr_quirks,
     legion_go_s_83n6_boost_floors_menu_only,
+    legion_go_s_83n6_low_boost_unproven,
     legion_go_s_83n6_rail_floors,
     lenovo_legion_firmware_attr_quirks,
-    xbox_ally_x_20_legacy_rail_floors,
+    xbox_ally_x20_legacy_rail_floors,
+    xbox_ally_x20_profile_bands,
     asus_legacy_overshoot_guard,
 )
 from lifecycle import read_mains_state
+from tdp.amdgpu_ppt import AmdgpuPptBackend
 from tdp.alib import AlibBackend
 from tdp.amd_dptc import AmdDptcBackend
 from tdp.arm_levels import ArmPerformanceLevels
@@ -26,6 +29,7 @@ from tdp.firmware_attr import FirmwareAttrBackend
 from tdp.intel_rapl import IntelRaplBackend, firmware_pl1_ceiling_w
 from tdp.msi_claw_intel import MsiClawIntelBackend
 from tdp.msi_claw_a8 import MsiClawA8FirmwareBackend
+from tdp.profile_bands import BandedAsusNbWmiBackend, BandedFirmwareAttrBackend, BandedProfile
 from tdp.ryzenadj import RyzenadjBackend
 from tdp.steamdeck_hwmon import SteamDeckHwmonBackend
 from tdp.types import TdpLimits
@@ -47,7 +51,7 @@ _STRICT_RYZENADJ_KEYS = _RYZENADJ_ONLY_KEYS - {"gpd_win_mini_2025"}
 # Zotac keeps its own unconfirmed-write fallback.
 _UNREADABLE_RYZENADJ_YIELDS = (
     _STRICT_RYZENADJ_KEYS - {"zotac_gaming_zone"}
-) | {"onexplayer_apex", "gpd_win5"}
+) | {"onexplayer_apex", "onexplayer_f1pro", "gpd_win5"}
 
 
 def _runtime_lock_path(root, name):
@@ -82,8 +86,17 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
     never changes selection. Both are AMD-only and excluded on Intel."""
     generic = device.is_generic
 
+    bands = xbox_ally_x20_profile_bands(device, root)
+    banded = {
+        "banded_profile": BandedProfile(
+            root, bands["driver"], bands["bands"],
+            state_path=_runtime_lock_path(root, "asus-platform-profile.found"),
+        ),
+        "auto_tdp_allowed": bands["auto_tdp_allowed"],
+    } if bands else {}
+
     def asus():
-        return FirmwareAttrBackend(
+        return (BandedFirmwareAttrBackend if bands else FirmwareAttrBackend)(
             "asus-armoury",
             fallback,
             root=root,
@@ -93,18 +106,14 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
                 root,
             ),
             trust_live_bounds=device.key == "rog_flow_z13",
+            low_rails_via_legacy=device.key == "rog_flow_z13",
             safety_lock_path=_runtime_lock_path(
                 root,
                 "firmware-asus-armoury.lock",
             ),
-            restore_on_release=os_id == "anatase",
-            relinquish_failed_restore=os_id == "anatase",
-            clamp_ownership_snapshot=True,
-            ownership_lock_path=_runtime_lock_path(
-                root,
-                "ownership-asus-armoury.lock",
-            ),
+            reselection_safe_after_use=os_id == "anatase",
             write_max_ac=charger_write_max(device),
+            **banded,
         )
 
     def lenovo():
@@ -112,8 +121,6 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
         boost_floors = legion_go_s_83n6_rail_floors(device, root)
         floors_menu_only = legion_go_s_83n6_boost_floors_menu_only(device, root)
         go_2_83n0 = legion_go_2_83n0_firmware_attr_quirks(device, root)
-        # 83N0 already hands a stuck firmware back to a named profile on its own.
-        hands_back = "firmware_handoff_profile" not in go_2_83n0
         backend = FirmwareAttrBackend(
             "lenovo-wmi-other",
             fallback,
@@ -122,16 +129,12 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
             is_generic=generic,
             rail_floors=None if floors_menu_only else boost_floors,
             menu_rail_floors=boost_floors if floors_menu_only else None,
+            restore_floors_on_refusal=legion_go_s_83n6_low_boost_unproven(device, root),
             safety_lock_path=_runtime_lock_path(
                 root,
                 "firmware-lenovo-wmi-other.lock",
             ),
-            restore_on_release=hands_back,
-            relinquish_failed_restore=hands_back,
-            ownership_lock_path=_runtime_lock_path(
-                root,
-                "ownership-lenovo-wmi-other.lock",
-            ),
+            reselection_safe_after_use="firmware_handoff_profile" not in go_2_83n0,
             write_max_ac=charger_write_max(device),
             **lenovo_legion_firmware_attr_quirks(device, root),
             **go_2_83n0,
@@ -140,7 +143,6 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
         )
         if go_s_83l3:
             backend.low_battery_hold_strategy = None
-        backend.seeds_from_readback = True
         return backend
 
     def msi():
@@ -154,6 +156,7 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
                 "firmware-msi-wmi-platform.lock",
             ),
             write_max_ac=charger_write_max(device),
+            keeps_watts_across_boots=is_msi_claw_8_ai_plus_a2vm(device, root),
         )
         if not is_msi_claw_8_ai_plus_a2vm(device, root) or not manual.supported:
             return manual
@@ -167,13 +170,16 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
                 root,
                 "firmware-msi-wmi-platform-auto.lock",
             ),
-            restore_on_release=True,
-            ownership_lock_path=_runtime_lock_path(
-                root,
-                "ownership-firmware-msi-wmi-platform.lock",
-            ),
         )
         return MsiClawIntelBackend(manual, auto_firmware, intel())
+
+    def amdgpu_ppt():
+        return AmdgpuPptBackend(
+            fallback,
+            root=root,
+            write_max_ac=charger_write_max(device),
+            overshoot_guard=True,
+        )
 
     def intel():
         return IntelRaplBackend(
@@ -203,16 +209,13 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
         return SteamDeckHwmonBackend(fallback, device.key, root=root)
 
     def asus_nb_wmi():
-        return AsusNbWmiBackend(
+        return (BandedAsusNbWmiBackend if bands else AsusNbWmiBackend)(
             fallback,
             root=root,
-            ownership_lock_path=_runtime_lock_path(
-                root,
-                "ownership-asus-nb-wmi.lock",
-            ),
             write_max_ac=charger_write_max(device),
-            rail_floors=xbox_ally_x_20_legacy_rail_floors(device, root),
+            rail_floors=xbox_ally_x20_legacy_rail_floors(device, root),
             overshoot_guard=asus_legacy_overshoot_guard(device, root),
+            **banded,
         )
 
     def dptc():
@@ -223,7 +226,6 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
             write_max_ac=charger_write_max(device),
             rail_max_ac=charger_cooler_max(device),
             safety_lock_path=_runtime_lock_path(root, "firmware-amd-dptc.lock"),
-            ownership_lock_path=_runtime_lock_path(root, "ownership-amd-dptc.lock"),
         )
 
     def msi_a8():
@@ -231,7 +233,6 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
             fallback,
             root=root,
             safety_lock_path=_runtime_lock_path(root, "firmware-msi-claw-a8.lock"),
-            ownership_lock_path=_runtime_lock_path(root, "ownership-msi-claw-a8.lock"),
             write_max_ac=charger_write_max(device),
         )
 
@@ -246,8 +247,6 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
 
     # Generic-AMD fallbacks, appended after every device-specific path: ryzenadj
     # first, then the acpi_call ALIB path when ryzenadj is absent.
-    amd_tail = [ryzenadj, alib]
-
     key = device.key
     # Unconfirmed ryzenadj writes were measured to hold the limit; ALIB let an Apex overshoot.
     unreadable_tail = (
@@ -255,6 +254,7 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
         if key in _UNREADABLE_RYZENADJ_YIELDS and ryzenadj_unverified is not None
         else []
     )
+    amd_tail = [ryzenadj, *(unreadable_tail or [alib])]
     if getattr(device, "arch", "x86") == "arm":
         return [arm_levels]
     if key == "desktop_pc":
@@ -279,6 +279,8 @@ def _candidates(device, fallback, root, ryzenadj, os_id=None, desktop_cpu=False,
         return []
     if key.startswith("steam_deck"):
         return [deck]
+    if key == "rog_xbox_ally":
+        return [amdgpu_ppt, asus, asus_nb_wmi, *amd_tail]
     if os_id != "anatase":
         if key == "msi_claw_a8":
             if os_id == "steamos":
@@ -376,11 +378,14 @@ def select_backend(device, root="/", ryzenadj_resolve=None, os_id=None,
 
     def ryzenadj_unverified():
         kwargs = {"resolve": ryzenadj_resolve} if ryzenadj_resolve is not None else {}
+        # F1 Pro already accepts manual charger requests on this write path.
+        # Only the verification source changes; Auto stays within the profile.
+        f1pro = device.key == "onexplayer_f1pro"
         backend = RyzenadjBackend(
             fallback,
             write_max=fallback.max_w,
-            write_max_ac=fallback.max_ac_w,
-            write_temp_limit=False,
+            write_max_ac=charger_write_max(device) if f1pro else fallback.max_ac_w,
+            write_temp_limit=f1pro,
             safety_lock_path=_runtime_lock_path(
                 root,
                 f"ryzenadj-unverified-{device.key}.lock",

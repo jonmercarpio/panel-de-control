@@ -1,7 +1,9 @@
+import { toaster } from "@decky/api";
 import { getGamePowerOwner, updateGameSteamSetting, type GamePowerOwnerState } from "../api";
+import { translate } from "../i18n";
 import { readRunningGame } from "../tdp/runningGame";
 import { createPerformanceSettingsDeps } from "./performanceSettingsRuntime";
-import { readPerformanceSettings, steamFpsCapValue, writePerformanceSetting } from "./performanceSettings";
+import { acceptsValue, keepsSetting, readPerformanceSettings, steamFpsCapValue, writePerformanceSetting } from "./performanceSettings";
 import { readSteamPerformanceProfile, resolveSteamPerformanceStore, syncSteamPerformanceProfile } from "./performanceRuntime";
 import { recordSteamPerformanceDiagnostic } from "./performanceDiagnostics";
 import { readString, writeString } from "../system/pdcStorage";
@@ -13,7 +15,15 @@ export function runSteamPerformanceTransaction<T>(operation: () => Promise<T>): 
   return next;
 }
 
-interface PowerSettingsStore {
+let panelWrites = 0;
+/** Marks what `write` sends to Steam's settings as Panel's, so it is not read as the user moving Steam's slider. */
+export function asPanelWrite<T>(write: () => T): T {
+  panelWrites += 1;
+  try { return write(); } finally { panelWrites -= 1; }
+}
+export function panelIsWriting(): boolean { return panelWrites > 0; }
+
+export interface PowerSettingsStore {
   GetClientSetting: (name: string) => [unknown, (value: number | boolean) => unknown];
 }
 
@@ -43,11 +53,11 @@ async function reapplyPowerSettings(stableAppid: string | null, liveAppid: numbe
     if (enabled && (!validValue || typeof setValue !== "function")) continue;
     if (validValue && typeof setValue === "function") {
       if (!sameContext()) return requested;
-      await setValue(value);
+      await asPanelWrite(() => setValue(value));
       requested = true;
     }
     if (!sameContext()) return requested;
-    await setEnabled(enabled);
+    await asPanelWrite(() => setEnabled(enabled));
     requested = true;
   }
   if (requested) recordSteamPerformanceDiagnostic("control", { status: "steam_power_reapply_requested" });
@@ -79,7 +89,7 @@ export async function reapplyResetPowerSettings(stableAppid: string | null, live
   if (!setters.length) return false;
   for (const setEnabled of setters) {
     if (!sameContext()) return false;
-    await setEnabled(false);
+    await asPanelWrite(() => setEnabled(false));
   }
   if (!sameContext()) return false;
   recordSteamPerformanceDiagnostic("control", { status: "steam_power_reset_requested" });
@@ -91,6 +101,32 @@ export async function reapplySteamPowerSettings(stableAppid: string, liveAppid: 
   catch { recordSteamPerformanceDiagnostic("control", { status: "steam_power_reapply_failed" }); return false; }
 }
 
+const RESTORE_ATTEMPTS = 5;
+const RESTORE_PAUSE_MS = 60_000;
+
+interface ControlTrack {
+  saved: number | boolean;
+  /** Read in Steam with the saved value. Only then is a later difference somebody's choice. */
+  confirmed: boolean;
+  /** Writes to Steam, or saves of `chosen`, that have not landed. */
+  attempts: number;
+  /** When the last of them went out: after a pause there is another round. */
+  tried?: number;
+  chosen?: number | boolean;
+  /** The player already knows `chosen` could not be saved. */
+  warned?: boolean;
+}
+
+const tracks = new Map<string, ControlTrack>();
+/** What was read before no longer proves that Steam has the saved values: they have to be read again. */
+export function forgetSteamReadings(): void { tracks.clear(); }
+
+/**
+ * Each saved value is restored when the game, its owner, its Steam profile, the screen or that saved value changes, and
+ * when its control comes back. Display controls are left alone outside the built-in screen.
+ * Once it has been read back from Steam, a later difference is a choice made in Steam's own menu and replaces it.
+ * Without that proof nothing is saved.
+ */
 interface AutoFpsCapResult {
   state: GamePowerOwnerState;
   written: Set<string>;
@@ -236,13 +272,13 @@ async function restoreAutoFpsCap(
       const current = requirements.settings.get("gamescope_app_target_framerate");
       if (!sameContext()) return { state: next, restored: false };
       if (entry.previousEnable !== null && enable !== entry.previousEnable) {
-        requirements.settings.set("gamescope_enable_app_target_framerate", entry.previousEnable);
+        asPanelWrite(() => requirements.settings!.set("gamescope_enable_app_target_framerate", entry.previousEnable!));
       }
       if (entry.previousDisable !== null && disable !== entry.previousDisable) {
-        requirements.settings.set("gamescope_disable_framelimit", entry.previousDisable);
+        asPanelWrite(() => requirements.settings!.set("gamescope_disable_framelimit", entry.previousDisable!));
       }
       if (current !== entry.previousFps) {
-        requirements.settings.set("gamescope_app_target_framerate", entry.previousFps);
+        asPanelWrite(() => requirements.settings!.set("gamescope_app_target_framerate", entry.previousFps));
       }
       if (!sameContext()) return { state: next, restored: false };
     } catch {
@@ -329,7 +365,7 @@ async function applyDirectClientFpsCap(
   if (enable !== true) {
     if (!sameContext()) return { state: next, handled: true };
     try {
-      settings.set("gamescope_enable_app_target_framerate", true);
+      asPanelWrite(() => settings.set("gamescope_enable_app_target_framerate", true));
       recordSteamPerformanceDiagnostic("control", {
         status: "auto_fps_request_sent", control_id: "gamescope_enable_app_target_framerate",
       });
@@ -342,7 +378,7 @@ async function applyDirectClientFpsCap(
   if (disable === true) {
     if (!sameContext()) return { state: next, handled: true };
     try {
-      settings.set("gamescope_disable_framelimit", false);
+      asPanelWrite(() => settings.set("gamescope_disable_framelimit", false));
       written.add("disableFrameLimit");
       next = await rememberAutoSteamSetting(game, next, "disableFrameLimit", false);
       recordSteamPerformanceDiagnostic("control", { status: "auto_fps_request_sent", control_id: "disableFrameLimit" });
@@ -353,7 +389,7 @@ async function applyDirectClientFpsCap(
   if (!sameContext()) return { state: next, handled: true };
   if (current !== targetFps) {
     try {
-      settings.set("gamescope_app_target_framerate", targetFps);
+      asPanelWrite(() => settings.set("gamescope_app_target_framerate", targetFps));
       written.add("appFrameRate");
       next = await rememberAutoSteamSetting(game, next, "appFrameRate", targetFps);
       recordSteamPerformanceDiagnostic("control", {
@@ -446,19 +482,22 @@ export function startSteamPerformanceOwnership(): () => void {
   let alive = true;
   let pending = false;
   let enteredOwner: string | null = null;
+  let trackedOwner: string | null = null;
+  const restoreAgain = () => { trackedOwner = null; forgetSteamReadings(); };
+  restoreAgain();
   const deps = createPerformanceSettingsDeps();
   const reconcile = () => {
     if (!alive || pending) return;
     pending = true;
     void runSteamPerformanceTransaction(async () => {
       const game = readRunningGame();
-      if (!alive || !game) { enteredOwner = null; return; }
+      if (!alive || !game) { enteredOwner = null; restoreAgain(); return; }
       const sameContext = () => {
         const current = readRunningGame();
         return alive && current?.appid === game.appid && current.liveAppid === game.liveAppid;
       };
-      const state = await getGamePowerOwner();
-      if (!sameContext() || state.context_appid !== game.appid || state.reset_pending) return;
+      const state = await getGamePowerOwner().catch((error) => { restoreAgain(); throw error; });
+      if (!sameContext() || state.context_appid !== game.appid || state.reset_pending) { restoreAgain(); return; }
       let capped: AutoFpsCapResult;
       if (state.auto_fps_cap?.enabled) {
         capped = await applyAutoFpsCap(deps, game, state, sameContext);
@@ -470,13 +509,15 @@ export function startSteamPerformanceOwnership(): () => void {
       const effectiveState = capped.state;
       const ownerKey = `${game.appid}:${game.liveAppid}:${effectiveState.owner}`;
       if (effectiveState.owner === "steam") {
+        restoreAgain();
         if (enteredOwner !== ownerKey && await reapplyPowerSettings(game.appid, game.liveAppid, () => alive)) enteredOwner = ownerKey;
         return;
       }
       enteredOwner = ownerKey;
       if (effectiveState.explicit_owner !== "pdc"
-        || effectiveState.supported !== true) return;
+        || effectiveState.supported !== true) { restoreAgain(); return; }
       const profile = readSteamPerformanceProfile(game.liveAppid);
+      if (profile !== "game") restoreAgain();
       if (profile === "unknown") return;
       if (profile === "global") {
         if (!capped.profileRequested) {
@@ -487,13 +528,54 @@ export function startSteamPerformanceOwnership(): () => void {
         }
         return;
       }
-      for (const control of readPerformanceSettings(deps)) {
+      if (trackedOwner !== ownerKey) { tracks.clear(); trackedOwner = ownerKey; }
+      const controls = readPerformanceSettings(deps).filter(({ id }) => keepsSetting(deps, id));
+      for (const id of tracks.keys()) if (!controls.some((control) => control.id === id)) tracks.delete(id);
+      let revision = effectiveState.revision;
+      for (const control of controls) {
         if (!sameContext()) return;
-        if (control.kind === "action" || capped.written.has(control.id)) continue;
-        const expected = effectiveState.steam_settings?.[control.id];
-        if (expected === undefined || expected === control.value) continue;
-        const result = await writePerformanceSetting(deps, { scope: "game", runningGameId: game.liveAppid }, control.id, expected);
-        recordSteamPerformanceDiagnostic("control", { status: `reconcile_${result.status}`, control_id: control.id });
+        if (capped.written.has(control.id)) continue;
+        // Another screen may have been plugged in during the previous write.
+        if (!keepsSetting(deps, control.id)) { tracks.delete(control.id); continue; }
+        const saved = effectiveState.steam_settings?.[control.id];
+        if (control.kind === "action" || saved === undefined) continue;
+        let track = tracks.get(control.id);
+        if (!track || track.saved !== saved) {
+          track = { saved, confirmed: false, attempts: 0 };
+          tracks.set(control.id, track);
+        }
+        if (control.value === saved) {
+          Object.assign(track, { confirmed: true, attempts: 0, chosen: undefined });
+          continue;
+        }
+        // Steam had to move a value the control no longer offers.
+        if (track.confirmed && !acceptsValue(control, saved)) { tracks.delete(control.id); continue; }
+        if (track.confirmed && track.chosen !== control.value) { Object.assign(track, { chosen: control.value, attempts: 0, warned: false }); continue; }
+        if (track.attempts >= RESTORE_ATTEMPTS) {
+          if (Date.now() - track.tried! < RESTORE_PAUSE_MS) continue;
+          track.attempts = 0;
+        }
+        track.tried = Date.now();
+        if (!track.confirmed) {
+          const result = await writePerformanceSetting(deps, { scope: "game", runningGameId: game.liveAppid }, control.id, saved);
+          if (result.status === "request_sent" || result.status === "failed") track.attempts += 1;
+          recordSteamPerformanceDiagnostic("control", { status: `reconcile_${result.status}`, control_id: control.id });
+          continue;
+        }
+        track.attempts += 1;
+        const result = await updateGameSteamSetting(game.appid, revision, control.id, control.value);
+        recordSteamPerformanceDiagnostic("control", { status: result.ok ? "steam_choice_saved" : "steam_choice_rejected", control_id: control.id });
+        if (!result.ok) {
+          // Something else was saved first: with its revision this one goes in.
+          if (result.detail === "stale_revision") { track.attempts -= 1; revision = result.revision; }
+          else if (result.detail === "steam_setting_save_failed" && track.attempts >= RESTORE_ATTEMPTS && !track.warned) {
+            track.warned = true;
+            toaster.toast({ title: translate("steam.performance.title"), body: translate("steam.performance.writeFailed") });
+          }
+          continue;
+        }
+        revision = result.revision;
+        tracks.set(control.id, { saved: control.value, confirmed: true, attempts: 0 });
       }
     }).catch(() => {
       if (alive) recordSteamPerformanceDiagnostic("control", { status: "ownership_unavailable" });

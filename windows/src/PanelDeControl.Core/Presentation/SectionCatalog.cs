@@ -99,7 +99,7 @@ public static class SectionCatalog
         }),
         new SectionDefinition("hud", "Hud", 0xFF3E7E5E, "", new[]
         {
-            new BlockDefinition("overlay", "BlockHudOverlay", ""),
+            new BlockDefinition("overlay", "BlockHudOverlay", "", implementedOnWindows: true),
         }),
         new SectionDefinition("params", "Launch", 0xFF955E44, "", new[]
         {
@@ -122,7 +122,8 @@ public static class SectionCatalog
         {
             new BlockDefinition("diagnostics", "BlockDiagnostics", "", implementedOnWindows: true),
             new BlockDefinition("reports", "BlockReports", "", implementedOnWindows: true),
-            new BlockDefinition("updates", "BlockUpdates", ""),
+            new BlockDefinition("updates", "BlockUpdates", "", implementedOnWindows: true),
+            new BlockDefinition("analytics", "BlockAnalytics", "", implementedOnWindows: true),
         }),
     };
 

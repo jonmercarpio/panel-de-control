@@ -53,8 +53,15 @@
       <DependentUpon>ControlPanelWidget.xaml</DependentUpon>
     </Compile>
     <Compile Include="BrightnessControlClient.cs" />
+    <Compile Include="ControlPanelWidget.Hud.cs" />
+    <Compile Include="HudClient.cs" />
     <Compile Include="RefreshRateClient.cs" />
+    <Compile Include="CompanionPipe.cs" />
     <Compile Include="ReportClient.cs" />
+    <Compile Include="UpdatesClient.cs" />
+    <Compile Include="ControlPanelWidget.Updates.cs">
+      <DependentUpon>ControlPanelWidget.xaml</DependentUpon>
+    </Compile>
     <Compile Include="Skins.cs" />
     <Compile Include="Components.cs" />
     <Compile Include="CpuControlClient.cs" />
@@ -66,6 +73,7 @@
     <Compile Include="TdpControlClient.cs" />
     <Compile Include="ThemesClient.cs" />
     <Compile Include="ThemesView.cs" />
+    <Compile Include="ThemesView.Channels.cs" />
     <Compile Include="UpscalersClient.cs" />
     <Compile Include="UpscalersView.cs" />
     <Compile Include="VisibleStackPanel.cs" />

@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import ipaddress
+import logging
 import os
 import socket
 import ssl
 import tempfile
 import time
+import zlib
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import (
-    HTTPSHandler,
     HTTPRedirectHandler,
     OpenerDirector,
     ProxyHandler,
@@ -21,11 +25,14 @@ from urllib.request import (
     build_opener,
 )
 
+from http_util import RacingHTTPSHandler
 from theme_remote_contract import normalize_pages_base_url
 
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 3
+_CONNECT_ATTEMPTS = 3
+_CONNECT_RETRY_S = 1.0
 _MAX_METADATA_BYTES = 64 * 1024
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _SHA256 = frozenset("0123456789abcdef")
@@ -84,7 +91,7 @@ def _default_opener() -> OpenerDirector:
     context = _default_ssl_context()
     return build_opener(
         ProxyHandler({}),
-        HTTPSHandler(context=context),
+        RacingHTTPSHandler(context=context),
         _NoRedirectHandler(),
     )
 
@@ -98,6 +105,13 @@ def _header(response: Any, name: str) -> str | None:
         if str(key).lower() == lower_name:
             return str(child)
     return None
+
+
+def _response_length(response: Any) -> str:
+    raw = _header(response, "Content-Length")
+    if raw is None:
+        return "missing"
+    return raw if len(raw) <= 20 and raw.isascii() and raw.isdecimal() else "invalid"
 
 
 def _fsync_directory(path: Path) -> None:
@@ -114,7 +128,10 @@ class ThemeHttpTransport:
         pages_base_url: str,
         *,
         opener: Any | None = None,
+        logger: logging.Logger | None = None,
         clock: Any = time.monotonic,
+        sleep: Any = time.sleep,
+        stopping: Any = lambda: False,
         connect_timeout: float = 5.0,
         read_timeout: float = 10.0,
         operation_timeout: float = 30.0,
@@ -131,7 +148,10 @@ class ThemeHttpTransport:
             raise ValueError("Theme transport timeouts must be positive")
         self._prefix = f"{self._base.path.rstrip('/')}/themes/v1/"
         self._opener = opener if opener is not None else _default_opener()
+        self._logger = logger or logging.getLogger(__name__)
         self._clock = clock
+        self._sleep = sleep
+        self._stopping = stopping
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
         self._operation_timeout = operation_timeout
@@ -176,25 +196,20 @@ class ThemeHttpTransport:
         return float(self._clock()) + self._operation_timeout
 
     def _check_deadline(self, deadline: float) -> None:
+        if self._stopping():
+            raise ThemeTransportError("lifecycle_stopping", "Theme service is stopping")
         if float(self._clock()) > deadline:
             raise ThemeTransportError("timeout", "Theme request exceeded its deadline")
 
     def _map_failure(self, error: BaseException) -> ThemeTransportError:
         if isinstance(error, ThemeTransportError):
             return error
+        if isinstance(error, URLError):
+            error = error.reason
         if isinstance(error, ssl.SSLError):
             return ThemeTransportError("tls_error", "Theme TLS verification failed")
         if isinstance(error, (TimeoutError, socket.timeout)):
             return ThemeTransportError("timeout", "Theme request timed out")
-        if isinstance(error, URLError):
-            reason = error.reason
-            if isinstance(reason, ssl.SSLError):
-                return ThemeTransportError("tls_error", "Theme TLS verification failed")
-            if isinstance(reason, (TimeoutError, socket.timeout)):
-                return ThemeTransportError("timeout", "Theme request timed out")
-            return ThemeTransportError("offline", "Theme service is unavailable")
-        if isinstance(error, OSError):
-            return ThemeTransportError("offline", "Theme service is unavailable")
         return ThemeTransportError("offline", "Theme service is unavailable")
 
     def _set_read_timeout(self, response: Any) -> None:
@@ -207,7 +222,35 @@ class ThemeHttpTransport:
         except (AttributeError, OSError):
             return
 
-    def _open_final(self, relative_path: str, accept: str, deadline: float) -> Any:
+    def _connect(self, request: Request, deadline: float) -> Any:
+        attempt = 1
+        while True:
+            started = float(self._clock())
+            request.total_timeout = deadline - started
+            try:
+                return self._opener.open(request, timeout=min(self._connect_timeout, deadline - started))
+            except HTTPError as error:
+                return error
+            except BaseException as error:
+                failure = self._map_failure(error)
+                cause = getattr(error, "reason", error)
+                self._logger.info(
+                    "Theme connection failed attempt=%d code=%s cause=%s errno=%s",
+                    attempt, failure.code, type(cause).__name__, getattr(cause, "errno", None),
+                )
+                now = float(self._clock())
+                # A slow name lookup is not cut short: another try can take as long as this one did.
+                no_time = now + _CONNECT_RETRY_S + max(self._connect_timeout, now - started) > deadline
+                if failure.code not in ("offline", "timeout") or attempt == _CONNECT_ATTEMPTS or no_time:
+                    raise failure from error
+            attempt += 1
+            self._sleep(_CONNECT_RETRY_S)
+            if self._stopping():
+                raise failure
+
+    def _open_final(
+        self, relative_path: str, accept: str, deadline: float, *, encoding: str = "identity",
+    ) -> Any:
         target = self._resolve(relative_path)
         for redirects in range(_MAX_REDIRECTS + 1):
             self._check_deadline(deadline)
@@ -215,18 +258,13 @@ class ThemeHttpTransport:
                 target,
                 headers={
                     "Accept": accept,
-                    "Accept-Encoding": "identity",
+                    "Accept-Encoding": encoding,
                     "Cache-Control": "no-cache",
                     "User-Agent": "Panel-de-Control-theme-client/1",
                 },
                 method="GET",
             )
-            try:
-                response = self._opener.open(request, timeout=self._connect_timeout)
-            except HTTPError as error:
-                response = error
-            except BaseException as error:
-                raise self._map_failure(error) from error
+            response = self._connect(request, deadline)
             status = int(getattr(response, "status", getattr(response, "code", 0)))
             if status in _REDIRECT_STATUSES:
                 location = _header(response, "Location")
@@ -248,15 +286,13 @@ class ThemeHttpTransport:
             return response
         raise ThemeTransportError("redirect_rejected", "Theme redirect limit was exceeded")
 
-    def _content_length(self, response: Any, maximum: int, code: str) -> int:
-        raw = _header(response, "Content-Length")
+    def _read_block(self, response: Any, deadline: float, remaining: int) -> bytes:
+        self._check_deadline(deadline)
         try:
-            length = int(raw or "")
-        except ValueError as error:
-            raise ThemeTransportError(code, "Theme response length is invalid") from error
-        if length <= 0 or length > maximum:
-            raise ThemeTransportError(code, "Theme response length is invalid")
-        return length
+            # One extra byte distinguishes an exact fit from a truncated oversized response.
+            return response.read(min(_CHUNK_BYTES, remaining + 1))
+        except Exception as error:
+            raise self._map_failure(error) from error
 
     @staticmethod
     def _require_mime(
@@ -269,37 +305,45 @@ class ThemeHttpTransport:
         if content_type not in expected_types:
             raise ThemeTransportError(code, "Theme response type is invalid")
 
-    def fetch_metadata(self, relative_path: str) -> bytes:
+    def _read_metadata(self, response: Any, deadline: float, maximum: int) -> bytes:
+        body = bytearray()
+        while block := self._read_block(response, deadline, maximum - len(body)):
+            body.extend(block)
+            if len(body) > maximum:
+                raise ThemeTransportError("descriptor_too_large", "Theme metadata exceeds its size limit")
+        if not body:
+            return b""
+        self._require_mime(response, "application/json", "invalid_descriptor")
+        declared = _response_length(response)
+        if declared.isdecimal() and len(body) != int(declared):
+            raise ThemeTransportError("size_mismatch", "Incomplete theme metadata")
+        if (_header(response, "Content-Encoding") or "").lower() == "gzip":
+            try:
+                with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+                    decoded = stream.read(maximum + 1)
+            except (OSError, EOFError, zlib.error) as error:
+                raise ThemeTransportError("invalid_descriptor", "Invalid compressed metadata") from error
+            if len(decoded) > maximum:
+                raise ThemeTransportError("descriptor_too_large", "Decoded metadata exceeds its size limit")
+            return decoded
+        return bytes(body)
+
+    def fetch_metadata(self, relative_path: str, *, maximum: int = _MAX_METADATA_BYTES) -> bytes:
         deadline = self._deadline()
-        response = self._open_final(relative_path, "application/json", deadline)
-        try:
-            self._require_mime(response, "application/json", "invalid_descriptor")
-            expected = self._content_length(
-                response, _MAX_METADATA_BYTES, "descriptor_too_large"
-            )
-            blocks: list[bytes] = []
-            total = 0
-            while True:
-                self._check_deadline(deadline)
-                try:
-                    block = response.read(min(_CHUNK_BYTES, expected - total + 1))
-                except BaseException as error:
-                    raise self._map_failure(error) from error
-                if not block:
-                    break
-                total += len(block)
-                if total > expected or total > _MAX_METADATA_BYTES:
-                    raise ThemeTransportError(
-                        "descriptor_too_large", "Theme metadata exceeds its size limit"
-                    )
-                blocks.append(block)
-            if total != expected:
-                raise ThemeTransportError(
-                    "size_mismatch", "Theme metadata size does not match its response"
+        for encoding in ("identity", "gzip"):
+            with closing(self._open_final(relative_path, "application/json", deadline, encoding=encoding)) as response:
+                body = self._read_metadata(response, deadline, maximum)
+                if body and encoding == "identity":
+                    return body
+                result = "retry" if encoding == "identity" else "empty"
+                self._logger.info(
+                    "Theme metadata %s variant=%s content_length=%s decoded=%d result=%s",
+                    relative_path, encoding, _response_length(response), len(body),
+                    "received" if body else result,
                 )
-            return b"".join(blocks)
-        finally:
-            response.close()
+                if body:
+                    return body
+        raise ThemeTransportError("invalid_descriptor", "Theme metadata is empty")
 
     def fetch_catalog(self) -> bytes:
         return self.fetch_metadata(_CATALOG_PATH)
@@ -316,9 +360,10 @@ class ThemeHttpTransport:
             not isinstance(expected_size, int)
             or isinstance(expected_size, bool)
             or expected_size <= 0
-            or expected_size > _MAX_ARTIFACT_BYTES
         ):
-            raise ThemeTransportError("artifact_too_large", "Theme artifact size is invalid")
+            raise ThemeTransportError("invalid_descriptor", "Theme artifact size is invalid")
+        if expected_size > _MAX_ARTIFACT_BYTES:
+            raise ThemeTransportError("artifact_too_large", "Theme artifact exceeds its size limit")
         if (
             not isinstance(expected_sha256, str)
             or len(expected_sha256) != 64
@@ -328,19 +373,29 @@ class ThemeHttpTransport:
         destination_path = Path(destination)
         destination_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = self._deadline()
-        response = self._open_final(relative_path, "application/zip", deadline)
         temporary: Path | None = None
+        total = 0
+        outcome = "interrupted"
+        response = None
         try:
-            self._require_mime(response, _ZIP_CONTENT_TYPES, "invalid_archive")
-            declared_size = self._content_length(
-                response, _MAX_ARTIFACT_BYTES, "artifact_too_large"
-            )
-            if declared_size != expected_size:
-                raise ThemeTransportError(
-                    "size_mismatch", "Theme artifact size does not match its descriptor"
+            # Pages varies its cache by Accept-Encoding. An empty 200 can be cached for identity alone.
+            for encoding in ("identity", "gzip"):
+                length = "unavailable"
+                response = self._open_final(relative_path, "application/zip", deadline, encoding=encoding)
+                length = _response_length(response)
+                block = self._read_block(response, deadline, expected_size)
+                if block:
+                    self._require_mime(response, _ZIP_CONTENT_TYPES, "invalid_archive")
+                    break
+                if encoding == "gzip":
+                    raise ThemeTransportError("size_mismatch", "Theme archive is empty")
+                response.close()
+                response = None
+                self._logger.info(
+                    "Theme download %s variant=identity catalog=%d content_length=%s received=0 result=retry",
+                    relative_path, expected_size, length,
                 )
             digest = hashlib.sha256()
-            total = 0
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 prefix=f".{destination_path.name}.",
@@ -349,21 +404,15 @@ class ThemeHttpTransport:
                 delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                while True:
-                    self._check_deadline(deadline)
-                    try:
-                        block = response.read(min(_CHUNK_BYTES, expected_size - total + 1))
-                    except BaseException as error:
-                        raise self._map_failure(error) from error
-                    if not block:
-                        break
+                while block:
                     total += len(block)
-                    if total > expected_size or total > _MAX_ARTIFACT_BYTES:
+                    if total > expected_size:
                         raise ThemeTransportError(
                             "size_mismatch", "Theme artifact exceeds its declared size"
                         )
                     stream.write(block)
                     digest.update(block)
+                    block = self._read_block(response, deadline, expected_size - total)
                 stream.flush()
                 os.fsync(stream.fileno())
             if total != expected_size:
@@ -378,12 +427,21 @@ class ThemeHttpTransport:
             os.replace(temporary, destination_path)
             temporary = None
             _fsync_directory(destination_path.parent)
+            outcome = "verified"
             return DownloadReceipt(
                 path=destination_path,
                 size=total,
                 sha256=actual_digest,
             )
+        except ThemeTransportError as error:
+            outcome = error.code
+            raise
         finally:
-            response.close()
+            if response is not None:
+                response.close()
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+            self._logger.info(
+                "Theme download %s variant=%s catalog=%d content_length=%s received=%d result=%s",
+                relative_path, encoding, expected_size, length, total, outcome,
+            )

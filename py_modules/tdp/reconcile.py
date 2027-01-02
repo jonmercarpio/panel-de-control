@@ -6,7 +6,8 @@ MIN_CORRECTION_S = 2.0
 RETRY_S = (0.5, 2.0, 5.0)
 DEGRADED_RETRY_S = 30.0
 DEGRADED_RETRY_MAX_S = 240.0
-CONFLICT_WINDOW_S = 30.0
+# Another manager can rewrite as slowly as every 15 s; three such writes span over 30 s.
+CONFLICT_WINDOW_S = 60.0
 CONFLICT_COUNT = 3
 UNVERIFIABLE_HEARTBEAT_S = 15.0
 
@@ -195,6 +196,7 @@ def decide(
     force=False,
     heartbeat_s=None,
     authoritative_reassert_s=None,
+    unmet=False,
 ):
     memory, conflict = _recent_memory(memory, now)
     if memory.live_limit_signature is not None:
@@ -277,7 +279,7 @@ def decide(
             conflict,
         )
     signature = _signature(targets, observation, tolerance)
-    if not signature:
+    if not signature and not unmet:
         reassert_s = _optional_delay(authoritative_reassert_s)
         status, reason = _steady_status(targets)
         clean = replace(

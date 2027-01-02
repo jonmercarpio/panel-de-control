@@ -1,20 +1,18 @@
-import { openFilePicker } from "@decky/api";
 import { useEffect, useState, type FC } from "react";
 
 import { addUpscalerUserFile, getUpscalerUserFileCandidates, removeUpscalerUserFile } from "../api";
 import { useI18n } from "../i18n";
 import { SKYRIM_STEAM_APP_ID } from "../launch/compose";
 import { upscalerErrorCode } from "./errorCode";
-import { holdPage } from "./pageMemory";
+import { pickUserFile } from "./pickUserFile";
 import { ListCard, ListRow, Note } from "./parts";
 import type { GameDetail, UserFile, UserFileCandidate } from "./types";
-import { cancelUserFileWatch, downloadUserFile, forgetWatchFailure, onUserFileWatch, watchFailure, watchingFor } from "./userFileWatch";
+import { cancelUserFileWatch, downloadUserFile, forgetWatchFailure, onUserFileWatch, reportFileFailure, watchFailure, watchingFor, type AfterImport } from "./userFileWatch";
 
-const EXTENSIONS = ["zip", "7z", "rar", "dll"];
 
 const shortPage = (url: string) => url.replace(/^https:\/\/(www\.)?/, "");
 
-const failureKey = (code: string) => code === "user_file_wrong" || code === "watch_expired" ? `up.error.${code}` : "up.error.user_file_unreadable";
+const failureKey = (code: string) => ["busy", "user_file_wrong", "watch_expired", "mod_rar_unsupported", "mod_rar_original"].includes(code) ? `up.error.${code}` : "up.error.user_file_unreadable";
 
 /** Files only the user can download, right under the upscaler: what is missing, which version is in, and where the
  *  file already in Downloads can be picked up with one press. */
@@ -23,13 +21,14 @@ export const UserFiles: FC<{
   files: UserFile[];
   disabled?: boolean;
   onDetail: (detail: GameDetail) => void;
-}> = ({ appid, files, disabled = false, onDetail }) => (
+  ready?: AfterImport;
+}> = ({ appid, files, disabled = false, onDetail, ready }) => (
   <>
-    {files.map((file) => <UserFileCard key={file.id} appid={appid} file={file} disabled={disabled} onDetail={onDetail} />)}
+    {files.map((file) => <UserFileCard key={file.id} appid={appid} file={file} disabled={disabled} onDetail={onDetail} ready={ready} />)}
   </>
 );
 
-const UserFileCard: FC<{ appid: string; file: UserFile; disabled: boolean; onDetail: (detail: GameDetail) => void }> = ({ appid, file, disabled, onDetail }) => {
+const UserFileCard: FC<{ appid: string; file: UserFile; disabled: boolean; onDetail: AfterImport; ready?: AfterImport }> = ({ appid, file, disabled, onDetail, ready }) => {
   const { t } = useI18n();
   const [folder, setFolder] = useState<string | null>(null);
   const [found, setFound] = useState<UserFileCandidate[]>([]);
@@ -65,17 +64,21 @@ const UserFileCard: FC<{ appid: string; file: UserFile; disabled: boolean; onDet
       onDetail(await action());
     } catch (failure) {
       const code = upscalerErrorCode(failure);
-      setError(t(code === "busy" ? "up.error.busy" : failureKey(code)));
+      setError(t(failureKey(code)));
+      reportFileFailure(appid, file.id, code);
     } finally {
       setBusy(false);
     }
   };
-  const adopt = (path: string) => run(() => addUpscalerUserFile(appid, file.id, path));
+  const adopt = (path: string) => run(async () => {
+    if (watchingFor(appid, file.id)) cancelUserFileWatch();
+    const detail = await addUpscalerUserFile(appid, file.id, path);
+    ready?.(detail);
+    return detail;
+  });
   const pick = async () => {
-    // The picker opens in Steam's main window and closes the QAM: the game page comes back with the panel.
-    holdPage();
-    const picked = await openFilePicker(0 as never, folder ?? "/home", true, true, undefined, EXTENSIONS).catch(() => null);
-    if (picked?.realpath) await adopt(picked.realpath);
+    const path = await pickUserFile(folder, true);
+    if (path) await adopt(path);
   };
 
   const nameKey = `up.userFile.name.${file.id}`;
@@ -102,7 +105,7 @@ const UserFileCard: FC<{ appid: string; file: UserFile; disabled: boolean; onDet
         ))}
         {waiting
           ? <ListRow label={t("up.userFile.waiting")} caption={t("up.userFile.waitingCaption")} spinner detail={t("up.cancel")} onPress={cancelUserFileWatch} />
-          : file.state !== "ready" && <ListRow label={t("up.userFile.download")} chevron disabled={disabled || busy} onPress={() => void downloadUserFile(appid, file)} />}
+          : file.state !== "ready" && <ListRow label={t("up.userFile.download")} chevron disabled={disabled || busy} onPress={() => void downloadUserFile(appid, file, ready)} />}
         <ListRow label={t(missing ? "up.userFile.choose" : "up.userFile.change")} chevron disabled={disabled || busy} onPress={() => void pick()} />
         {!missing && (
           <ListRow danger label={t("up.userFile.remove")} disabled={disabled || busy} onPress={() => void run(() => removeUpscalerUserFile(appid, file.id))} />

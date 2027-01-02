@@ -4,16 +4,20 @@ import type { LaunchReceipt } from "./launchOwnership";
 import type { MakoProfile } from "../api";
 import report from "../../tests/fixtures/issue_1641_mako.json";
 
-const state = vi.hoisted(() => ({ launch: "", launchKnown: true, receipt: null as LaunchReceipt | null, failWrite: false, failSave: false, ignoreWrite: false, keys: [] as string[] }));
+const state = vi.hoisted(() => ({ launch: "", launchKnown: true, receipt: null as LaunchReceipt | null, owner: "", failWrite: false, failSave: false, ignoreWrite: false, keys: [] as string[] }));
 const mako = vi.hoisted(() => ({ getMakoStatus: vi.fn(), setMakoGame: vi.fn(), recordUiEvent: vi.fn() }));
+const track = vi.hoisted(() => vi.fn());
+vi.mock("../system/productAnalytics", () => ({ analyticsConsent: () => null, trackProductEvent: track }));
 vi.mock("../system/uiEvents", () => ({ recordUiEvent: mako.recordUiEvent }));
 vi.mock("../api", () => ({
+  setEclipseMod: vi.fn(async (_id, path) => ({ eclipse: { state: path ? "active" : "off" } })),
   getMakoStatus: mako.getMakoStatus,
   setMakoGame: mako.setMakoGame,
-  getUpscalerLaunchReceipt: vi.fn(async () => state.receipt),
+  getUpscalerLaunchReceipt: vi.fn(async (_appid: string, owner: string) => !state.owner || state.owner === owner ? state.receipt : null),
   setUpscalerLaunchReceipt: vi.fn(async (appid: string, owner: string, receipt: LaunchReceipt) => {
     if (state.failSave) return false;
     state.keys.push(`${appid}/${owner}`);
+    state.owner = owner;
     state.receipt = structuredClone(receipt);
     return true;
   }),
@@ -27,6 +31,8 @@ vi.mock("../launch/steamApi", () => ({
   }),
 }));
 import { applyManagedLaunch } from "./managedLaunch";
+import { changeEclipse, recoverEclipse } from "./eclipseLaunch";
+import { setEclipseMod } from "../api";
 import { saveMakoProfile } from "./makoProfile";
 import { readAppDetails, writeLaunchOptions } from "../launch/steamApi";
 import { getUpscalerLaunchReceipt, setUpscalerLaunchReceipt } from "../api";
@@ -37,8 +43,88 @@ describe("managed launch receipt", () => {
     state.launch = "%command% -dx12";
     state.launchKnown = true;
     state.receipt = null;
+    state.owner = "";
     state.failWrite = state.failSave = state.ignoreWrite = false;
     state.keys = [];
+  });
+
+  it("shares GTA IV overrides with other mods and keeps later edits", async () => {
+    state.launch = 'WINEDLLOVERRIDES="dinput8=n,b" gamemoderun %command% -windowed';
+    await changeEclipse("12210", "download");
+    expect(state.launch).toContain('"dinput8,d3d9=n,b"');
+    state.launch = state.launch.replace('d3d9=', 'd3d9,version=') + " -novid";
+    await changeEclipse("12210", null);
+    expect(state.launch).toBe('WINEDLLOVERRIDES="dinput8,version=n,b" gamemoderun %command% -windowed -novid');
+  });
+
+  it.each(["-windowed", "%command%", "%command% -dx12", '%command% "-DX12"', 'WINEDLLOVERRIDES="dxgi=n,b" %command%'])("migrates Sparking once and restores %s", async original => {
+    state.launch = original;
+    await recoverEclipse("1790600", "active");
+    expect(state.launch).toContain('WINEDLLOVERRIDES="dxgi=n,b"');
+    expect(state.launch.match(/-dx12/gi)).toHaveLength(1);
+    await changeEclipse("1790600", null);
+    expect(state.launch).toBe(original);
+  });
+
+  it("does not install over a quoted graphics API choice", async () => {
+    state.launch = '%command% "-DX11"';
+    await expect(changeEclipse("1790600", "/downloads/DBSZ.zip")).rejects.toThrow();
+    expect(writeLaunchOptions).not.toHaveBeenCalled();
+  });
+
+  it("leaves a later graphics API choice alone on reopen and removal", async () => {
+    state.launch = "";
+    await changeEclipse("1790600", "/downloads/DBSZ.zip");
+    state.launch = state.launch.replace("-dx12", "-dx11");
+    await recoverEclipse("1790600", "active");
+    await changeEclipse("1790600", null);
+    expect(state.launch).toBe("-dx11");
+  });
+
+  it("retries removal after Steam rejects the write and the files are gone", async () => {
+    state.launch = "-windowed";
+    await changeEclipse("1790600", "/downloads/DBSZ.zip");
+    state.failWrite = true;
+    await expect(changeEclipse("1790600", null)).rejects.toThrow();
+    state.failWrite = false;
+    await recoverEclipse("1790600", "off");
+    expect(state.launch).toBe("-windowed");
+  });
+
+  it("reports a single RAR failure when launch sync rolls back the installation", async () => {
+    state.launch = 'WINEDLLOVERRIDES="dxgi=b" %command%';
+    await expect(changeEclipse("1790600", "/downloads/DBSZ.rar")).rejects.toThrow();
+    expect(setEclipseMod).toHaveBeenLastCalledWith("1790600", null);
+    expect(track).toHaveBeenCalledExactlyOnceWith("operation_failed", "upscalers:eclipse_rar", null);
+  });
+
+  it("backs out a conflicting activation without touching the user's launch", async () => {
+    state.launch = 'WINEDLLOVERRIDES="dxgi=b" %command%';
+    await expect(changeEclipse("1790600", "/downloads/DBSZ.zip")).rejects.toThrow();
+    expect(setEclipseMod).toHaveBeenLastCalledWith("1790600", null);
+    expect(writeLaunchOptions).not.toHaveBeenCalled();
+  });
+
+  it("allows activation and removal when Steam explicitly reports empty options", async () => {
+    state.launch = "";
+    const desired = { env: { LSFGVK_PROFILE: "pdc-1" } };
+    expect((await applyManagedLaunch("1", 1, "lsfg", desired)).ok).toBe(true);
+    expect(state.launch).toContain("LSFGVK_PROFILE=pdc-1");
+    expect((await applyManagedLaunch("1", 1, "lsfg", {})).ok).toBe(true);
+    expect(state.launch).toBe("");
+  });
+
+  it("preserves launch options and ownership if Steam omits the launch field", async () => {
+    const desired = { env: { LSFGVK_PROFILE: "pdc-1" } };
+    state.launchKnown = false;
+    expect((await applyManagedLaunch("1", 1, "lsfg", desired)).ok).toBe(false);
+    expect(state.launch).toBe("%command% -dx12");
+    state.launchKnown = true;
+    expect((await applyManagedLaunch("1", 1, "lsfg", desired)).ok).toBe(true);
+    const receipt = state.receipt;
+    state.launchKnown = false;
+    expect((await applyManagedLaunch("1", 1, "lsfg", {})).ok).toBe(false);
+    expect(state.receipt).toEqual(receipt);
   });
 
   it("does not write launch options when ownership preparation fails", async () => {
@@ -53,18 +139,10 @@ describe("managed launch receipt", () => {
   it("stores recoverable ownership under stable identity and confirms launch before success", async () => {
     expect((await applyManagedLaunch("ns:Game", 3000000001, "mako", { wrappers: ["~/.local/bin/mako-run"] }, { isNonSteam: true })).ok).toBe(true);
     expect(state.launch).toBe("~/.local/bin/mako-run %command% -dx12");
-    expect(state.keys).toEqual(["ns:Game/mako", "ns:Game/mako"]);
+    expect(state.keys).toEqual(["ns:Game/generator", "ns:Game/generator"]);
     expect(writeLaunchOptions).toHaveBeenCalledWith(3000000001, state.launch, true, true);
     expect((await applyManagedLaunch("ns:Game", 3000000002, "mako", {}, { isNonSteam: true })).ok).toBe(true);
-    expect(state.launch).toBe("%command% -dx12");
-  });
-
-  it("keeps custom env and returns the preservation warning without claiming ownership", async () => {
-    state.launch = 'LSFGVK_PROFILE="custom profile" %command%';
-    const result = await applyManagedLaunch("1", 1, "lsfg", { env: { LSFGVK_PROFILE: "pdc-1" } });
-    expect(result).toEqual({ ok: true, preserved: { env: ["LSFGVK_PROFILE"], wrappers: [] } });
-    expect(state.launch).toBe('LSFGVK_PROFILE="custom profile" %command%');
-    expect(state.receipt?.env).toEqual([]);
+    expect(state.launch).toBe("-dx12");
   });
 
   it("preserves a user-edited value during uninstall", async () => {
@@ -102,10 +180,32 @@ describe("managed launch receipt", () => {
   it("rejects unreadable or ambiguous options and receipt read failures before writing", async () => {
     vi.mocked(readAppDetails).mockResolvedValueOnce(null);
     expect((await applyManagedLaunch("1", 1, "mako", {})).ok).toBe(false);
-    state.launch = 'sh -c "%command%"';
-    expect((await applyManagedLaunch("1", 1, "mako", {})).ok).toBe(false);
+    state.launch = 'sh -c "%command%" %command%';
+    expect((await applyManagedLaunch("1", 1, "mako", { env: { MAKO_PROFILE: "pdc-1" } })).ok).toBe(false);
+    expect(mako.recordUiEvent).toHaveBeenCalledWith(
+      "upscalers", "launch", expect.objectContaining({ reason: "ambiguous", cause: "several_commands" }), false, null,
+    );
     vi.mocked(getUpscalerLaunchReceipt).mockRejectedValueOnce(new Error("private detail"));
     expect((await applyManagedLaunch("1", 1, "mako", {})).ok).toBe(false);
+    expect(writeLaunchOptions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['A="$(id)" %command%', "~/lsfg "], ["%command% > /tmp/log", ""], ["cd /games; %command%", "~/lsfg "],
+  ])("turns a generator off whatever the user wrote next to it: %s", async (written, before) => {
+    state.launch = `${before}DXVK_HDR=1 %command%`;
+    const wrapper = "/home/deck/.local/share/panel-de-control/mako/5/bin/mako-launch";
+    await applyManagedLaunch("1", 1, "mako", { env: { MAKO_PROFILE: "pdc-1", DXVK_HDR: "0" }, wrappers: [wrapper], replaceEnv: ["DXVK_HDR"], replaceWrappers: ["lsfg"] });
+    expect(state.launch).not.toContain("lsfg");
+    state.launch = written.replace("%command%", state.launch);
+    expect((await applyManagedLaunch("1", 1, "mako", {})).ok).toBe(true);
+    expect(state.launch).toBe(written.replace("%command%", `DXVK_HDR=1 ${before}%command%`));
+    expect(state.receipt?.env).toEqual([]);
+  });
+
+  it("says so when Panel's words are inside something it can't take apart", async () => {
+    state.launch = 'sh -c "MAKO_PROFILE=pdc-1 %command%"';
+    expect(await applyManagedLaunch("1", 1, "mako", {})).toMatchObject({ ok: false, settled: true });
     expect(writeLaunchOptions).not.toHaveBeenCalled();
   });
 
@@ -138,17 +238,7 @@ describe("managed launch receipt", () => {
     expect(writeLaunchOptions).not.toHaveBeenCalled();
   });
 
-  it("rejects a partial activation before writing when an external wrapper must be preserved", async () => {
-    state.launch = "mako-run --custom %command%";
-    const next = await applyManagedLaunch("1", 1, "mako", { wrappers: ["~/.local/bin/mako-launch"], env: { MAKO_CONFIG: '"/tmp/owned"' } }, { requireComplete: true });
-    expect(next.ok).toBe(false);
-    expect(next.preserved.wrappers).toEqual(["mako-run"]);
-    expect(state.launch).toBe("mako-run --custom %command%");
-    expect(writeLaunchOptions).not.toHaveBeenCalled();
-    expect(setUpscalerLaunchReceipt).not.toHaveBeenCalled();
-  });
-
-  it.each(["removed", "partially removed", "replaced", "unreadable", "rollback", "disable scaling"])("saves Mako only when its missing launch options can be restored (%s)", async (edit) => {
+  it.each(["removed", "partially removed", "replaced", "unreadable", "rollback", "disable scaling"])("puts Mako's launch options back whatever happened to them, unless Steam can't say what they are (%s)", async (edit) => {
     const appid = report.appid;
     const liveAppid = Number(appid);
     const profile: Partial<MakoProfile> = { enabled: true, engine: 5, multiplier: 2, scaling_enabled: true };
@@ -170,8 +260,8 @@ describe("managed launch receipt", () => {
     const config: Partial<MakoProfile> = edit === "rollback" ? profile
       : edit === "disable scaling" ? { scaling_enabled: false } : { multiplier: 2 };
     const explicit = !["rollback", "disable scaling"].includes(edit);
-    const save = saveMakoProfile(appid, liveAppid, config, true, edit === "unreadable", explicit);
-    if (["replaced", "unreadable", "rollback", "disable scaling"].includes(edit)) {
+    const save = saveMakoProfile(appid, liveAppid, config, true, { restoreMissing: explicit });
+    if (edit === "unreadable") {
       await expect(save).rejects.toThrow("launch_failed");
       expect(writeLaunchOptions).not.toHaveBeenCalled();
       expect(state.launch).toBe(editedLaunch);
@@ -183,10 +273,11 @@ describe("managed launch receipt", () => {
     expect(state.launch).toContain(wrapper);
     for (const [name, value] of Object.entries(env)) expect(state.launch).toContain(`${name}=${value}`);
     expect(mako.recordUiEvent).toHaveBeenCalledWith(
-      "upscalers", "launch", expect.objectContaining({ reason: "confirmed", restoredMissing: edit === "removed" ? 4 : 3 }), true,
+      "upscalers", "launch", expect.objectContaining({ reason: "confirmed", ...(explicit && edit !== "replaced" ? { restoredMissing: edit === "removed" ? 4 : 3 } : {}) }), true, null,
     );
     expect((await applyManagedLaunch(appid, liveAppid, "mako", {}, { isNonSteam: true })).ok).toBe(true);
-    expect(state.launch).toBe(userLaunch);
+    // The user's own setup for Mako was out of the way meanwhile, not lost.
+    expect(state.launch).toBe(edit === "replaced" ? "MAKO_PROFILE=external RADV_DEBUG=nodcc /opt/mako-launch --custom gamescope %command% --title-id example" : userLaunch);
   });
 
 
@@ -212,18 +303,19 @@ it("keeps recoverable ownership when Steam writes but every readback is unavaila
     expect(state.launch).toBe("mako-run %command% -dx12");
   });
 
-  it("does not replace a user edit after an uncertain write", async () => {
+  it("activates over a user edit made after an uncertain write, and gives that edit back", async () => {
     vi.mocked(readAppDetails).mockResolvedValueOnce({ launch: state.launch } as never)
       .mockResolvedValueOnce({ launch: state.launch } as never)
       .mockResolvedValueOnce({ launch: state.launch } as never)
       .mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
-    expect((await applyManagedLaunch("1", 1, "mako", { wrappers: ["mako-run"], env: { MAKO_CONFIG: "owned" } })).pending).toBe(true);
-    state.launch = "MAKO_CONFIG=custom mako-run --custom %command% -dx12";
-    vi.mocked(writeLaunchOptions).mockClear();
-    const result = await applyManagedLaunch("1", 1, "mako", { wrappers: ["mako-run"], env: { MAKO_CONFIG: "owned" } }, { requireComplete: true });
-    expect(result.ok).toBe(false);
-    expect(state.launch).toBe("MAKO_CONFIG=custom mako-run --custom %command% -dx12");
-    expect(writeLaunchOptions).not.toHaveBeenCalled();
+    const desired = { wrappers: ["/panel/mako-launch"], env: { MAKO_CONFIG: "owned" } };
+    expect((await applyManagedLaunch("1", 1, "mako", desired)).pending).toBe(true);
+    const edited = "MAKO_CONFIG=custom mako-run --custom %command% -dx12";
+    state.launch = edited;
+    expect((await applyManagedLaunch("1", 1, "mako", desired, { requireComplete: true })).ok).toBe(true);
+    expect(state.launch).toBe("MAKO_CONFIG=owned /panel/mako-launch %command% -dx12");
+    expect((await applyManagedLaunch("1", 1, "mako", {})).ok).toBe(true);
+    expect(state.launch).toBe(edited);
   });
 
   it("can retry removal when Steam ignored the first write", async () => {
@@ -261,6 +353,16 @@ it("keeps recoverable ownership when Steam writes but every readback is unavaila
     expect(state.receipt?.pending).not.toBe(true);
   });
 
+  it("writes nothing when cancelled after noting the intent, and keeps the earlier receipt", async () => {
+    let checks = 0;
+    const result = await applyManagedLaunch("1", 1, "mako", { wrappers: ["mako-run"] }, { cancelled: () => { checks++; return !!state.receipt; } });
+    expect(result.ok).toBe(false);
+    expect(result.pending).toBeFalsy();
+    expect(checks).toBe(1);
+    expect(writeLaunchOptions).not.toHaveBeenCalled();
+    expect(state.receipt).toMatchObject({ env: [] });
+  });
+
   it("reports pending ownership even when launch options cannot be read on retry", async () => {
     state.receipt = { version: 1, pending: true, env: [], wrappers: { before: [], applied: ["mako-run"], added: ["mako-run"] } };
     vi.mocked(readAppDetails).mockResolvedValueOnce(null);
@@ -274,6 +376,7 @@ describe("Lossless explicit configuration", () => {
     vi.clearAllMocks();
     state.launch = 'CUSTOM=1 gamemoderun %command% -dx12 --user-option';
     state.receipt = null;
+    state.owner = "";
     state.failWrite = state.failSave = state.ignoreWrite = false;
     state.keys = [];
   });
@@ -286,14 +389,6 @@ describe("Lossless explicit configuration", () => {
     expect(state.launch).toContain("gamemoderun %command% -dx12 --user-option");
     expect((await applyManagedLaunch("1", 1, "lsfg", {})).ok).toBe(true);
     expect(state.launch).toBe(original);
-  });
-  it("refuses a conflicting external configuration without replacing it", async () => {
-    state.launch = 'LSFGVK_CONFIG="/external/custom.toml" ' + state.launch;
-    const original = state.launch;
-    const result = await applyManagedLaunch("1", 1, "lsfg", { env }, { requireComplete: true });
-    expect(result.ok).toBe(false);
-    expect(state.launch).toBe(original);
-    expect(writeLaunchOptions).not.toHaveBeenCalled();
   });
   it("preserves a configuration path edited by the user after activation", async () => {
     await applyManagedLaunch("1", 1, "lsfg", { env }, { requireComplete: true });

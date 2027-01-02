@@ -268,7 +268,7 @@ const storeProfileIds = (store: SteamPerformanceStore) => ({
 });
 
 const recordResolvedStore = (
-  source: "global" | "current_runtime" | "scoped_var" | "legacy_snapshot",
+  source: "global" | "current_runtime" | "legacy_snapshot" | "vite_scope",
 ): void => {
   recordSteamPerformanceDiagnostic("store", {
     status: "ready",
@@ -326,23 +326,23 @@ export function resolveSteamPerformanceStore(): SteamPerformanceStore | null {
       return currentStore;
     }
 
-    const scopedStore = storeSingleton(
-      typeof findVar === "function" ? findVar(isStoreClass) : undefined,
-    );
-    if (scopedStore?.msgLimits) {
-      recordResolvedStore("scoped_var");
-      return scopedStore;
+    // A live Vite store still waiting for limits must not fall through to a stale snapshot.
+    let scoped: unknown;
+    let scopeError: unknown;
+    try {
+      scoped = findVar?.(isStoreClass);
+    } catch (error) {
+      scopeError = error;
     }
-
-    const Store = findModuleExport(isStoreClass) as SteamPerformanceStoreClass | undefined;
-    const snapshotStore = storeSingleton(Store);
-    if (snapshotStore?.msgLimits) {
-      recordResolvedStore("legacy_snapshot");
-      return snapshotStore;
+    const store = storeSingleton(scoped ?? findModuleExport(isStoreClass));
+    if (store?.msgLimits) {
+      recordResolvedStore(scoped ? "vite_scope" : "legacy_snapshot");
+      return store;
     }
     recordSteamPerformanceDiagnostic("store", {
-      status: "unavailable",
-      source: "none",
+      status: scopeError ? "resolution_failed" : "unavailable",
+      source: scoped || scopeError ? "vite_scope" : "none",
+      ...(scopeError ? { error: steamPerformanceError(scopeError) } : {}),
     });
     return null;
   } catch (error) {
@@ -388,6 +388,30 @@ export function readSteamPerformanceProfile(runningGameId: number | null): Steam
     return active === current ? "game" : "unknown";
   } catch {
     return "unknown";
+  }
+}
+
+/** Steam knows this game is in front, but still points at the profile of a different one. */
+export function steamProfileIsFromAnotherGame(runningGameId: number): boolean {
+  try {
+    const store = resolveSteamPerformanceStore();
+    const current = validProfileId(store?.nCurrentGameID);
+    const active = validProfileId(store?.nActiveProfileGameID);
+    if (current === null || active === null) return false;
+    const stale = current !== STEAM_GLOBAL_PROFILE_GAME_ID
+      && active !== STEAM_GLOBAL_PROFILE_GAME_ID
+      && active !== current
+      && appIdFromSteamGameId(current) === String(runningGameId);
+    if (stale) {
+      recordSteamPerformanceDiagnostic("profile", {
+        status: "active_profile_from_another_game",
+        current_game_id: current,
+        active_profile_game_id: active,
+      });
+    }
+    return stale;
+  } catch {
+    return false;
   }
 }
 

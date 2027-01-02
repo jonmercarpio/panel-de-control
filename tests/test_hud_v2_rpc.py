@@ -1,7 +1,9 @@
 import asyncio
+import time
 import types
 
 from hud_v2.rpc import HudV2Rpc, StreamUnsupported
+from hud_v2.sampler import HudSampler
 
 
 class FakePerf:
@@ -50,6 +52,21 @@ class Host(HudV2Rpc):
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def test_shortcut_renews_from_disk_after_backend_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("hud_v2.rpc.ShortcutWatch.start", lambda self: None)
+
+    async def verify():
+        await Host(tmp_path).set_hud_v2({"enabled": True, "mode": "v2", "shortcut": "F10"})
+        restarted = Host(tmp_path)
+        await restarted.hud_v2_shortcut(7)
+        state = restarted._support_hud_v2_state()
+        assert state["shortcutConfigured"] and state["shortcutDevices"] == 0
+        await restarted.hud_v2_shortcut(None)
+        assert restarted._support_hud_v2_state()["shortcutDevices"] is None
+
+    run(verify())
 
 
 def test_state_reports_settings_and_capabilities(tmp_path):
@@ -331,3 +348,36 @@ def test_unload_cancels_the_thumbnail_warming(tmp_path):
         assert seen["cancel"].is_set() is True
 
     run(scenario())
+
+
+def test_support_state_keeps_the_last_measured_fps(tmp_path):
+    host = Host(tmp_path)
+    assert host._support_hud_v2_state()["lastFps"] is None
+    host._hud_v2_sampler = types.SimpleNamespace(
+        measured={"appid": 7, "fps": 59.94, "at": time.monotonic() - 5}, last_values={}, last_values_at=None)
+    last = host._support_hud_v2_state()["lastFps"]
+    assert last["appid"] == 7 and last["fps"] == 59.9 and 5 <= last["ageS"] < 60
+
+
+def test_support_state_keeps_the_values_the_overlay_last_drew(tmp_path):
+    class Perf(FakePerf):
+        def frames_since(self, after):
+            return 10.0, [(10.0, 16_666_667)]
+
+    host = Host(tmp_path)
+    host._hud_v2_sampler = HudSampler(Perf(), lambda: 7, lambda wanted: {"vram": 1.7744, "cpu_temp": None}, lambda: 10.0)
+    host._hud_v2_sampler.snapshot({"fps", "vram", "cpu_temp"})
+    assert host._support_hud_v2_state()["lastValues"] == {"fps": 60.0, "vram": 1.8, "cpu_temp": None}
+
+
+def test_a_shortcut_recording_leaves_its_outcome_in_the_diary(tmp_path, monkeypatch):
+    entries = []
+    monkeypatch.setattr("hud_v2.rpc._diary", lambda event, **fields: entries.append((event, fields)))
+
+    def start(watch):
+        watch.sources, watch.heard = ["hidraw7"], True
+        watch.notify("Pad:L1+R1")
+
+    monkeypatch.setattr("hud_v2.rpc.ShortcutWatch.start", start)
+    assert run(Host(tmp_path).hud_v2_record_pad("start")) == "Pad:L1+R1"
+    assert entries == [("v2_pad_recording", {"outcome": "recorded", "sources": ["hidraw7"], "heard": True})]

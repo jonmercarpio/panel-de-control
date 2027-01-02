@@ -1,5 +1,5 @@
 /** Steam's own window (Big Picture) reports this app id when it is in front of a running game. */
-const STEAM_APPID = 769;
+export const STEAM_APPID = 769;
 /** How often Steam's route is read while Steam holds the focus. */
 const ROUTE_POLL_MS = 200;
 
@@ -23,11 +23,23 @@ function steamUi(): SteamUiFocus | undefined {
  *  beside the game; the library and the game's page have routes of their own. */
 const GAME_ROUTE = "/apprunning";
 
+interface SteamMainWindow {
+  m_locationPathname?: string;
+  BrowserWindow?: Window;
+  m_CompositionStateStore?: CompositionStore;
+}
+
+function mainWindow() {
+  const { SteamUIStore } = globalThis as { SteamUIStore?: { WindowStore?: { GamepadUIMainWindowInstance?: SteamMainWindow } } };
+  return SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
+}
+
 function onGameRoute(): boolean {
   try {
-    const path = (globalThis as unknown as { SteamUIStore?: { WindowStore?: { GamepadUIMainWindowInstance?: { m_locationPathname?: string } } } })
-      .SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance?.m_locationPathname;
-    return typeof path === "string" && path.startsWith(GAME_ROUTE);
+    const main = mainWindow();
+    if (!main?.m_locationPathname?.startsWith(GAME_ROUTE)) return false;
+    // Exit confirmations keep /apprunning, but the HUD would cover their actions.
+    return !main.BrowserWindow?.document.querySelector(".FullModalOverlay .ModalOverlayContent.active .GenericDialogBase");
   } catch {
     return false;
   }
@@ -80,4 +92,28 @@ export function createSteamFocusPort(read: () => SteamUiFocus | undefined = stea
       };
     },
   };
+}
+
+interface Subscribable { Value?: unknown; Subscribe?(listener: (value: unknown) => void): { Unregister?(): void } | undefined }
+interface CompositionStore { GetCurrentlyFocusedAppidSubscribableValue?(): Subscribable | undefined }
+
+export function focusedAppValue(): Subscribable | null {
+  try {
+    return mainWindow()?.m_CompositionStateStore?.GetCurrentlyFocusedAppidSubscribableValue?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeAppFocus(listener: (value: unknown) => void): () => void {
+  try {
+    const subscription = focusedAppValue()?.Subscribe?.(listener);
+    if (subscription?.Unregister) return () => {
+      try { subscription.Unregister?.(); } catch { /* Steam already closed the window. */ }
+    };
+  } catch {
+    // The composition store can be replaced while Steam rebuilds its window.
+  }
+  const timer = setInterval(() => listener(focusedAppValue()?.Value), 1000);
+  return () => clearInterval(timer);
 }

@@ -67,6 +67,8 @@ public sealed class OptiScalerLogReport
 
     public string? Fsr4Provider { get; internal set; }
 
+    internal string? DittoVersion { get; set; }
+
     public LogResolution? InitialResolution { get; internal set; }
 
     public bool TextureFailure { get; internal set; }
@@ -178,6 +180,8 @@ public static class OptiScalerLog
     private static readonly Regex Clock = new(@"^\[([0-9]{2}):([0-9]{2}):([0-9]{2})\.[0-9]+\]", Options);
     private static readonly Regex ErrorLine = new(@"\[(?:E|C)\]\s\s*(?:(?:`anonymous-namespace'::)?([A-Za-z_][\w:]{0,60}))?", Options);
     private static readonly Regex OldFsr = new(@"^(?:FSR (?:(2)\.(\d+)|(3)\.(\d+))(?:\.\d+)?)\z", Options);
+    // OptiScaler 0.9 names the scaler it falls back to by its ini id and never logs its version.
+    private static readonly Regex OldFsrId = new(@"^fsr2(\d)(?:_12)?\z", Options);
     private static readonly Regex AnrPacing = new(@"^\[([0-9]{2}):([0-9]{2}):([0-9]{2})\.[0-9]+\] \[info\] pacing: [0-9]+ real frames .*?evaluates ours ([0-9]+)", Options | RegexOptions.Multiline);
     private static readonly Regex AnrLine = new(@"^\[([0-9]{2}):([0-9]{2}):([0-9]{2})\.[0-9]+\]", Options | RegexOptions.Multiline);
     private static readonly Regex FsrFamily = ProviderFamily("fsr");
@@ -222,7 +226,68 @@ public static class OptiScalerLog
         }
 
         Parse(text, report);
+        if (text.Contains("Loaded custom DittoSR") && report.Fsr4Provider is null
+            && report.Upscaler is "FSR 3.X" or "DLSS" or "DittoSR")
+        {
+            ReadDitto(target, text, report, since);
+        }
         return report;
+    }
+
+    private static void ReadDitto(string target, string text, OptiScalerLogReport report, DateTime? since)
+    {
+        var load = Regex.Match(text, @"CustomProviders::Load Loaded custom DittoSR from .*[\\/]DittoSR[\\/](ffx|ffx_vk|dlss)[\\/]",
+            Options | RegexOptions.IgnoreCase | RegexOptions.RightToLeft);
+        var folder = load.Groups[1].Value.ToLowerInvariant();
+        if (!load.Success || (report.Upscaler != "DittoSR" && (folder == "dlss") != (report.Upscaler == "DLSS")))
+        {
+            return;
+        }
+        // FSR 3.X names the custom interface, not the implementation that processed the frame.
+        report.Upscaler = report.UpscalerReady = null;
+        var path = target;
+        string log;
+        try
+        {
+            foreach (var part in new[] { "OptiScaler", "custom", "DittoSR", folder, "dittosr.log" })
+            {
+                path = Path.Combine(path, part);
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return;
+                }
+            }
+            var info = new FileInfo(path);
+            if (info.LastWriteTimeUtc < since?.ToUniversalTime() || info.LastWriteTimeUtc < report.Started)
+            {
+                return;
+            }
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            log = DecodeHeadAndTail(stream);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+        const RegexOptions last = Options | RegexOptions.RightToLeft | RegexOptions.Multiline;
+        var version = Regex.Match(log, @"^\d\d:\d\d:\d\d\.\d+ DittoSR (\d+\.\d+\.\d+) loaded from ", last);
+        var ran = Regex.Match(log, @"^(\d\d:\d\d:\d\d\.\d+) DittoSR ran \(frame [1-9]\d*\)", last);
+        var change = Regex.Match(text, @"^\[(\d\d:\d\d:\d\d\.\d+)\].*init successful for .*, upscaler changed", last);
+        if (!version.Success || !ran.Success || ran.Index < version.Index)
+        {
+            return;
+        }
+        if (change.Success)
+        {
+            if (!TimeSpan.TryParse(ran.Groups[1].Value, CultureInfo.InvariantCulture, out var frame)
+                || !TimeSpan.TryParse(change.Groups[1].Value, CultureInfo.InvariantCulture, out var switched)
+                || (frame - switched).TotalMilliseconds is < -1 and > -43200000 or > 43200000)
+            {
+                return;
+            }
+        }
+        report.Upscaler = "DittoSR";
+        report.DittoVersion = version.Groups[1].Value;
     }
 
     /// <summary>Reads the facts out of log text; <see cref="Read"/> adds the file's times.</summary>
@@ -253,6 +318,10 @@ public static class OptiScalerLog
     {
         string? family = null;
         var available = report.Present && !report.Stale;
+        if (available && report.DittoVersion is { } ditto && !report.Dx11InputRejected)
+        {
+            return new ProviderObservation("dittosr", "DittoSR", ditto, null, "dittosr_log", "log_provider");
+        }
         if (available && report.Upscaler is { } upscaler)
         {
             var token = upscaler.ToLowerInvariant().Trim();
@@ -319,7 +388,8 @@ public static class OptiScalerLog
         }
 
         var old = OldFsr.Match(report.UpscalerReady ?? string.Empty);
-        var fsr2 = old.Groups[2].Success ? old.Groups[2].Value : null;
+        var oldId = OldFsrId.Match((report.Upscaler ?? string.Empty).Trim());
+        var fsr2 = old.Groups[2].Success ? old.Groups[2].Value : oldId.Success ? oldId.Groups[1].Value : null;
         if (fsr2 is null && !report.TextureFailure)
         {
             return null;

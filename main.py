@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import copy
 import glob
+import importlib
 import inspect
 import json
 import math
@@ -16,6 +18,7 @@ from concurrent.futures import (
     CancelledError as FutureCancelledError,
     ThreadPoolExecutor,
     TimeoutError as FutureTimeoutError,
+    wait as wait_futures,
 )
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -27,9 +30,11 @@ import decky
 # py_modules/ is on sys.path → import TOP-LEVEL (never `from py_modules.x import`).
 # First plugin import: puts py_modules ahead of system packages with the same name.
 import pdc_import_paths  # noqa: F401
+import bytecode_cache
 import auto_tdp
 from auto_tdp_learning import AutoTdpLearningStore
 import decky_socket_guard
+import plugin_copies
 import device_registry
 import device_tree
 import game_freeze
@@ -45,9 +50,16 @@ import journal
 import game_force_close
 import journal_context
 import pulse
+import steam_ui_runaway
 import self_updater
 import steam_class_map
+import connect_client
+import release_channels
+import release_signature
+import theme_access
+import theme_keeps
 import theme_activation
+import theme_channels
 import theme_class_translation
 import theme_health
 import theme_packages
@@ -56,6 +68,7 @@ import theme_storage
 import theme_transport
 from version import read_version
 from json_store import atomic_json_save
+from accessories.jsaux_pixel import transport as pixel_transport
 from accessories.jsaux_pixel.runtime import Runtime as PixelRuntime
 from settings_store import SettingsStore
 import theme_artwork
@@ -67,6 +80,7 @@ from tdp.extra_range import extra_tdp_max_ac, is_strix_halo, with_extra
 from tdp.low_battery_hold import LOW_BATTERY_PERCENT, decide_hold
 from tdp.measured_power import MeasuredLimitWatch
 from tdp import powerstation as powerstation_conflict
+from tdp import profile_writes
 from tdp import steamos_manager as steamos_manager_conflict
 from tdp.steam_download_mode import (
     SteamDownloadModeHold,
@@ -162,6 +176,7 @@ from audio import safe as audio_safe
 from audio import tone as audio_tone
 from cpu.info import read_cpu_info, read_cpu_model
 from cpu.controls import CoreControl, SmtControl, select_boost
+from cpu.gpd_win5 import GpdWin5Cores, GpdWin5Coordinator, select_core_control
 from cpu.coordinator import CpuCoordinator, CpuCoordinatorResult
 from cpu.frequency import NullCpuFrequency, select_cpu_frequency
 from cpu.profiles import CpuProfileStore
@@ -172,6 +187,8 @@ from controllers import detect as controller_detect
 from controllers import hhd as controller_hhd
 from controllers import conflict as controller_conflict
 from controllers import factory as controller_factory
+from controllers import legion_boot
+from controllers import mute_key
 from controllers.store import RemapStore
 from controllers.dbus import IpDbus
 from sysfs import read_int, read_str
@@ -183,8 +200,6 @@ from mangohud import ownership as mangohud_ownership
 from mangohud.apply import apply_hud, clear_presets, reload_sessions
 from mangohud.coordinator import HudClosed, HudCoordinator, HudStale
 from mangohud.observations import TimedValue, fresh_value
-from pdc_report import collector as report_collector
-from pdc_report import client as report_client
 from ambient.rpc import AmbientRpc
 from hud_v2 import sensors as hud_v2_sensors
 from hud_v2.rpc import HudV2Rpc
@@ -192,8 +207,11 @@ from steam_cleaner import SteamCleanerError, SteamCleanerService
 from steam_cleaner.media import measure_screenshot_paths
 from upscalers import UpscalerError, UpscalerService
 from upscalers import diagnostics as upscaler_diagnostics
+from upscalers import eclipse as upscaler_eclipse
 from upscalers import game_session as upscaler_game_session
 from upscalers import games as upscaler_games
+from upscalers.lsfg import supports_model as lsfg_supports_model
+from upscalers import user_mods as upscaler_mods
 from upscalers.service import REPORT_BUDGET_S as UPSCALER_REPORT_BUDGET_S
 from kiosk.controller import KioskController
 from remote_access import RemoteAccess
@@ -217,6 +235,16 @@ _ECO_INPUT_REPORT_S = 1.0
 _ECO_RESCAN_S = 5.0
 _SCREEN_WAKE_RETRY_S = 2.0
 _ECO_INPUT_EVENT = "pdc_eco_input"
+# Below the silence that turns the screen off, so a gamepad in use is never probed.
+_ECO_SILENCE_CHECK_S = 20
+_TDP_CHOICE_EVENT = "pdc_tdp_choice"
+_RIVAL_REFRESH_S = 300.0
+_HHD_TDP_POLL_S = 15.0
+_HHD_TDP_MISSES = 3
+# SteamOS writes its limit about 0.4 s after the setting changes, later on a busy machine.
+_STEAM_RELEASE_S = 5.0
+_POWER_BACK_RETRY_S = 30.0
+_RESTART_S = 60.0
 _SUPPORT_CONTEXT_INTERVAL_S = 900
 _SUPPORT_AFTER_ACTION_S = 5
 _ENGINE_UPDATE_DELAY_S = 60
@@ -275,7 +303,7 @@ _SUPPORT_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...] | None], ...]] = {
         ("get_audio_state", ("enabled", "preset", "route", "bass", "loudness", "balance", "has_game_profile")),
     ),
     "mandos": (
-        ("_safe_controller_config", ("manager", "manager_version", "buttons", "has_game_profile")),
+        ("_safe_controller_config", ("manager", "manager_version", "buttons", "has_game_profile", "boot_recovery")),
     ),
     "hud": (
         ("get_hud_state", (
@@ -299,7 +327,7 @@ _SUPPORT_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...] | None], ...]] = {
         ("_theme_report_diagnostics", (
             "early_themes", "installed", "other_active_themes", "other_active_targets", "activation_phase",
             "activation_quarantined",
-            "recent_failures", "health", "catalog",
+            "recent_failures", "health", "catalog", "channels",
         )),
         ("_support_custom_artwork", None),
         ("_support_duo_artwork", None),
@@ -315,6 +343,7 @@ _SUPPORT_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...] | None], ...]] = {
 # How often the audio EQ watcher checks the active output route (headphones vs speakers)
 # to re-apply the per-route curve with the QAM closed.
 _AUDIO_POLL_S = 4
+_AUDIO_RECHECK_S = 60
 _OVERSHOOT_BACKENDS = frozenset(
     ("firmware-attr:asus-armoury", "firmware-attr:lenovo-wmi-other")
 )
@@ -322,11 +351,16 @@ _OVERSHOOT_VIEW_STALE_S = 10.0
 _MEASURED_REASSERTS = 1
 _MEASURED_SOURCE_RECHECK_S = 60.0
 _MEASURED_EXTERNAL_HOLD_S = 60.0
+_TAKE_CONTROL_ATTEMPTS = 4
 _PROFILE_REASSERT_BACKENDS = frozenset(("firmware-attr:asus-armoury",))
 _LOW_BATTERY_WATCH_S = 60.0
+_UNDONE_RETRY_S = 5.0
+_UNDONE_RETRY_MAX_S = 300.0
 _AUDIO_RETRY_MAX_S = 60
 _NIGHT_TICK_S = 30  # how often the night-mode clock checks for a schedule-edge crossing
-_SHUTDOWN_DRAIN_TIMEOUT_S = 12.0
+_THEME_SHUTDOWN_TIMEOUT_S = 2.0
+_SHUTDOWN_DRAIN_TIMEOUT_S = 0.4  # Leave most of Decky's five-second grace for hardware handoff.
+bytecode_cache.keep_main(sys._getframe().f_code, __file__)
 _DECKY_SOCKET_GUARD = decky_socket_guard.install(log=decky.logger)
 _RPC_CONTEXT_UNSET = object()
 _monotonic = time.monotonic
@@ -363,6 +397,7 @@ _ROG_CHARGE_LIMIT_PROFILES = frozenset({
     "rog_ally_x",
     "rog_xbox_ally",
     "rog_xbox_ally_x",
+    "rog_xbox_ally_x20",
 })
 # After a resume: pulse samples every 2 s and marks each re-apply step for this long.
 _RESUME_WINDOW_S = 60.0
@@ -385,6 +420,10 @@ _USER_TDP_REASONS = frozenset({
     "firmware-mode-rollback",
 })
 
+_FAN_CURVE_WAIT_S = 5.0
+_FAN_CURVE_MAX_WAIT_S = 300.0
+_FAN_CURVE_LOST_AGAIN_S = 600.0
+
 # "custom" = our TDP owns the rails, vs a named platform_profile mode.
 _CUSTOM_MODE = "custom"
 _STABLE_THEME_VERSION = re.compile(
@@ -397,6 +436,13 @@ _OFFICIAL_THEME_CHANNEL = theme_remote.OfficialThemeChannel(
 )
 _THEME_CATALOG_CACHE_FILE = "theme-catalog-cache.json"
 _THEME_EARLY_CACHE_FILE = "theme-early-cache.json"
+_THEME_CHANNELS_FILE = "theme-channels.json"
+_THEME_RELEASES_FILE = "theme-releases.json"
+_CONNECT_ORIGIN = "https://connect.hooandee.dev"
+_CONNECT_SESSION_FILE = "connect-session.json"
+_THEME_ACCESS_FILE = "theme-access.json"
+_THEME_KEEPS_FILE = "theme-keeps.json"
+_THEME_COPIES_DIR = "theme-copies"
 _THEME_EXTENSION_RECEIPTS_FILE = "theme-extension-receipts.json"
 _THEME_STORAGE_DIR = "theme-storage"
 _THEME_EARLY_INSTALLS_FILE = "theme-early-installs.json"
@@ -589,6 +635,7 @@ DEFAULTS = {
     "desktop_gpu_w": 80,
     "desktop_prev_tdp_control": None,
     "desktop_power_handoff": None,
+    "steam_slider_loans": {},
     "fremont_fan_handoff_pending": False,
     "auto_tdp": False,
     # Learn from usage (local-only telemetry powering fan-curve suggestions). Opt-out:
@@ -618,6 +665,7 @@ DEFAULTS = {
     # Unload hands TDP back to HHD, so the player's choice of Panel is kept apart.
     "hhd_tdp_takeover": False,
     "steamdeck_ppt_previous": None,
+    "cpu_managed": False,
     # HDR output on/off (only meaningful on HDR-capable panels — see device.hdr).
     "hdr_enabled": False,
     # Battery charge limit: when enabled, cap charging at `charge_limit_percent`
@@ -625,6 +673,8 @@ DEFAULTS = {
     "charge_limit_enabled": False,
     "charge_limit_percent": 80,
     "charge_limit_chosen": None,
+    # Turned off in Panel and not confirmed yet. Only then is an on/off limit written off.
+    "charge_limit_off_pending": False,
     "low_battery_hold_latched_boot": None,
     "charge_limit_full_once_until": None,
     "charge_limit_full_once_restore_pending": False,
@@ -682,7 +732,69 @@ DEFAULTS = {
 }
 
 
+class _HealthInbox:
+    """One bounded worker-to-loop handoff per consent period."""
+
+    def __init__(self, drain):
+        self.loop = asyncio.get_running_loop()
+        self.drain = drain
+        self.lock = threading.Lock()
+        self.pending = []
+
+    def post(self, signal, event="health_signal"):
+        with self.lock:
+            if len(self.pending) >= 32 or (self.pending and self.pending[-1][:2] == (signal, event)):
+                return
+            self.pending.append((signal, event, time.time()))
+            if len(self.pending) == 1:
+                try:
+                    self.loop.call_soon_threadsafe(self.drain, self)
+                except RuntimeError:
+                    self.pending.clear()
+
+
+def _power_source() -> str:
+    return "charger" if read_on_ac() else "battery"
+
+
+def _machine_id() -> str:
+    return "/".join(read_str(f"/sys/class/dmi/id/{field}") or "" for field in ("sys_vendor", "product_name", "board_name"))
+
+
 class Plugin(AmbientRpc, HudV2Rpc):
+    _analytics_disabled = False
+    _tdp_yielded = False
+    _tdp_chosen_at = {}
+    _tdp_own_since = {}
+    _hhd_retaken = False
+    _steam_releasing = False
+    _steam_release_max = None
+    _power_unread = False
+    _panel_left = None
+    _mute_key = None
+    _fan_curve_restored_at = float("-inf")
+    _fan_curve_retry_at = 0.0
+    _fan_curve_wait_s = _FAN_CURVE_WAIT_S
+    _fan_curve_profile_writes = 0
+    _fan_curve_owed = False  # dropped and not written again yet
+    _panel_shown = None  # the power source where the chip has already shown Panel's watts
+    _gpu_window_written = None
+    _hhd_tdp_managed = False
+    _hhd_tdp_due_at = 0.0
+    _hhd_tdp_misses = 0
+    _analytics_allowed = None
+    _analytics_pending_disable = False
+    _analytics_setting_lock = None
+    _analytics_loop = None
+    _health_inbox = None
+    _analytics_start = None
+    _health_timer = None
+    _health_pending = None
+    _deferred_analytics = None
+    _tdp_alert = None
+    _analytics_task: asyncio.Task | None = None
+    _product_analytics = None
+
     # Re-fit + re-apply the learned fan curve every this-many collected in-game
     # samples. The sampler ticks every 5 s only while in-game, so 360 × 5 s ≈ 30 min
     # of ACTUAL play — matching the telemetry histogram's ~30 min decay half-life so
@@ -766,7 +878,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
             os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "tdp_profiles.json"),
             default_watts=self._device.tdp_default or 15,
             legacy_auto_key="flip_ds_auto_tdp" if self._capped_ryzenadj_max() is not None else None,
+            machine=_machine_id(),
+            on_late_read=self._recall_tdp_moments,
         )
+        self._tdp_chosen_at, self._tdp_own_since = {}, {}
         self._power_ownership = PowerOwnershipStore(
             os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "power_ownership.json")
         )
@@ -837,6 +952,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._low_battery_hold_last_write_at = None
         self._low_battery_watch_at = 0.0
         self._low_battery_below = None
+        self._battery_charge_low = False
         self._low_battery_hold_cached_reassert_s = None
         self._low_battery_hold_last_failure = None
         self._primary_tdp_live_max_seen = None
@@ -895,8 +1011,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
         # touch the daemon when the effective profile actually changes.
         self._controller_backend = controller_factory.select_controller_backend(
             self._controller,
-            RemapStore(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "controller_remap.json")),
-            IpDbus(event_cb=self._log_controller_event),
+            RemapStore(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR,
+                                    "deck_paddles.json" if self._device.key in ("steam_deck_oled", "steam_deck_lcd")
+                                    else "controller_remap.json")),
+            IpDbus(event_cb=self._log_controller_event, version=self._controller.get("version")),
             self._device,
         )
         self._controller_action_inflight = False
@@ -992,12 +1110,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
         # HDR output on/off (gamescope). State lives in settings (hdr_enabled); gated to
         # HDR-capable panels with gamescope.
         self._hdr_backend = HdrBackend(run_gamescopectl)
+        self._hdr_lock = threading.Lock()
         self._screen_sleep = ScreenSleep()
         self._input_wake = InputWake()
         self._screen_lease_at = 0.0
         self._screen_lock = asyncio.Lock()
         self._screen_want = False
         self._eco_watch_task = None
+        self._eco_input_at = 0.0
+        self._eco_hears_gamepad = False
         # In-game performance overlay (MangoHud). Single global model; applied by
         # writing ~/.config/MangoHud/presets.conf, which Steam reads per overlay level.
         self._hud = HudStore(
@@ -1056,13 +1177,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
         }
         self._smt = SmtControl()
         self._boost = select_boost()
-        self._cores = CoreControl(read_only=True) if self._monitor_only_power_fans() else CoreControl()
-        self._cpu_frequency = self._build_cpu_frequency_control()
-        self._cpu_coordinator = CpuCoordinator(
-            self._cores, self._smt, self._boost, self._cpu_frequency
+        self._cores = (
+            CoreControl(read_only=True) if self._monitor_only_power_fans() else select_core_control()
         )
+        self._cpu_frequency = self._build_cpu_frequency_control()
+        self._cpu_coordinator = self._make_cpu_coordinator()
         self._cpu_generation = 0
         self._cpu_last_result = None
+        self._undone_restores = {}
+        self._undone_suspend_time = None
+        self._undone_quiet_until = 0.0
         self._cpu_history = deque(maxlen=32)
         self._cpu_mutation_lock = asyncio.Lock()
         self._cpu_shutdown = False
@@ -1089,16 +1213,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._gpu_mutation_lock = asyncio.Lock()
         self._gpu_shutdown = False
         self._gpu_owned = bool(self._settings.get("gpu_handoff_pending"))
-        self._gpu_releasing = False
+        self._gpu_releasing = None
         self._gpu_manual_inflight = 0
         self._reapply_generation = 0
         self._last_reapply_trigger = None
         # Topology + freq range are static — read once (only SMT/boost state is live).
-        # ORDER-CRITICAL: read AFTER CoreControl() above, which onlines all CPUs. The
-        # kernel drops an offline CPU's topology/core_id, so counting cores here before
-        # every core is online undercounts (e.g. 2 cores on an 8-core chip). Keep this
-        # after self._cores.
+        # Read after topology discovery: Linux hides the core_id of offline CPUs.
+        # The Win 5 retains its passively observed map for the current boot.
         self._cpu_info = read_cpu_info()
+        self._cores.restore_offline()
         # Real silicon name (static) shown in the DeviceHeader instead of the hardcoded
         # table chip; read once here like _cpu_info. None on generic or when unreadable.
         self._chip = (
@@ -1107,6 +1230,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             else None
         )
         self._current_appid = None
+        self._game_power_peak = {}
         self._current_game_name = None  # display name of the running game (for the HUD)
         # HUD (MangoHud) plugin-state metrics: the presets.conf path + the shown pdc
         # ids, cached by _apply_hud so the auto loop can re-bake fresh values each tick
@@ -1168,6 +1292,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._tdp_backend_used = False
         self._tdp_backend_history = deque(maxlen=8)
         self._tdp_conflict_persistent = False
+        self._tdp_rival_plugins = []
+        self._tdp_rival_refresh_at = None
+        self._steam_release_until = 0.0
+        self._tdp_handing_back = False
+        self._power_look = self._tdp_observation, None
+        self._power_own_shown = None
+        self._power_back_retry_at = 0.0
+        self._found_without_control = not self._tdp_control_on()
+        self._power_half_written = bool(getattr(self._tdp_backend, "safety_locked", False))
+        self._recall_tdp_moments()
+        self._steam_tdp_announced = None
         self._tdp_history = deque(maxlen=32)
         self._tdp_guard_task = None
         self._tdp_shutdown = False
@@ -1215,6 +1350,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._offload_futures = set()
         self._audio_apply_failures = 0
         self._audio_watch_resume_at = 0.0
+        self._audio_settled_until = 0.0
         self._audio_last_apply = None
         self._test_sample = None
         self._ui_active = False
@@ -1245,6 +1381,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     def _save(self) -> None:
         self._store.save(self._settings)
+
+    def _save_or_retry(self) -> None:
+        """The guard saves it when there is room."""
+        if not self._store.save_or_keep(self._settings):
+            decky.logger.error("Settings not saved yet")
 
     def _persist_desktop_power_state(self, state) -> None:
         previous = copy.deepcopy(self._settings.get("desktop_power_handoff"))
@@ -1418,6 +1559,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     async def _steam_cleaner_diagnostics(self) -> dict:
         try:
+            from pdc_report import collector as report_collector
             service = await self._get_steam_cleaner()
             return report_collector.steam_cleaner_snapshot(service.diagnostics())
         except Exception:  # noqa: BLE001
@@ -1469,15 +1611,26 @@ class Plugin(AmbientRpc, HudV2Rpc):
         loop = asyncio.get_running_loop()
         service = await loop.run_in_executor(None, self._upscalers)
         actions = {"configure", "set_identity", "set_exe", "record_added_args", "refresh_wiki", "set_ini",
-                   "verify", "capture_frame", "add_mod", "remove_mod", "lsfg_install", "lsfg_adopt_foreign", "lsfg_restore_foreign",
-                   "adopt_foreign", "restore_foreign", "lsfg_uninstall", "lsfg_game", "mako_install", "mako5_install", "mako_game", "press_key", "set_image_settings", "restore_image_settings", "begin_scaler_transition", "finish_scaler_transition"}
+                   "verify", "capture_frame", "add_mod", "remove_mod", "set_eclipse", "set_mhgu_recomp", "remove_mhgu_hd", "lsfg_install", "lsfg_restore_foreign",
+                   "adopt_foreign", "restore_foreign", "remove_external_mod", "restore_external_mod", "lsfg_uninstall", "lsfg_game", "mako_install", "mako5_install", "mako_game", "press_key", "set_image_settings", "restore_image_settings", "begin_scaler_transition", "finish_scaler_transition"}
         tracked = method in actions
         appid = str(args[0]) if args and args[0] is not None else "global"
         requested = upscaler_diagnostics.fields(args[1] if len(args) > 1 else None, upscaler_diagnostics.REQUEST_KEYS)
-        if method == "set_ini" and len(args) > 2:
+        if method in ("set_eclipse", "add_mod") and len(args) > 1 and str(args[1]).lower().endswith(".rar"):
+            if method == "set_eclipse" and "package_root" in upscaler_eclipse.CATALOG.get(appid, {}):
+                requested["source"] = "rar_pinned"
+            else:
+                try:
+                    reader = await loop.run_in_executor(None, upscaler_mods.archive_reader, Path(args[1]))
+                except upscaler_mods.ModError:
+                    reader = "unsupported"
+                requested["source"] = f"rar_{reader}"
+        elif method == "set_ini" and len(args) > 2:
             requested = await loop.run_in_executor(None, lambda: service.diagnostic_ini_request(appid, args[1], args[2]))
         elif method == "lsfg_game":
             requested["enabled"] = len(args) > 1 and args[1] is not None
+        elif method == "set_mhgu_recomp":
+            requested["quality"] = str(args[1])[:16] if len(args) > 1 and args[1] is not None else None
         elif method == "mako_game" and (len(args) <= 1 or args[1] is None):
             requested.update(enabled=False, scaling_enabled=False)
         elif method == "set_image_settings" and len(args) > 1 and isinstance(args[1], dict):
@@ -1501,7 +1654,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             if method in ("mako_install", "mako5_install"):
                 return service.mako_install(5 if method == "mako5_install" else 4, origin)
             operation = getattr(service, method)
-            if method in ("lsfg_install", "lsfg_adopt_foreign"):
+            if method == "lsfg_install":
                 return operation(*args, origin=origin)
             return operation(*args)
 
@@ -1527,6 +1680,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         return result
 
     async def _upscalers_job(self, kind: str, appid: str, method: str, *args) -> dict:
+        inbox = self._health_inbox
         self._init()
         loop = asyncio.get_running_loop()
         service = await loop.run_in_executor(None, self._upscalers)
@@ -1549,6 +1703,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
             level = "INFO" if job.get("state") == "done" else "WARNING"
             _upscalers_journal(level, kind, appid=appid, state=job.get("state"), error=job.get("error"),
                                job_id=job.get("id"), requested=upscaler_diagnostics.fields(args[0] if args else None, upscaler_diagnostics.REQUEST_KEYS))
+            transient = kind == "install" and job.get("error") in (
+                "running", "busy", "transition_recovered", "transition_pending", "download_failed", "updating",
+            )
+            # Health signals speak of the upscaler itself; other jobs report their failure on their own card.
+            if kind in ("install", "uninstall") and not transient and job.get("state") == "error" and job.get("error") not in ("cancelled", "canceled"):
+                signal = {"running": "scaler_game_running", "transition_conflict": "scaler_transition_conflict"}.get(
+                    job.get("error"), "scaler_install_failed" if kind == "install" else "scaler_uninstall_failed")
+                if inbox is not None:
+                    inbox.post(signal)
 
         self._upscaler_executor.submit(work)
         return service.job() or {}
@@ -1606,6 +1769,23 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     async def get_upscaler_mod_candidates(self, appid: str) -> dict:
         return await self._upscalers_call("mod_candidates", str(appid))
+
+    async def set_upscaler_eclipse_mod(self, appid: str, path: str | None, expected: str | None = None) -> dict:
+        if expected is not None:
+            return await self._upscalers_call("set_eclipse", str(appid), path, expected)
+        return await self._upscalers_call("set_eclipse", str(appid), path)
+
+    async def set_upscaler_mhgu_recomp(self, appid: str, quality: str | None) -> dict:
+        return await self._upscalers_call("set_mhgu_recomp", str(appid), quality)
+
+    async def get_upscaler_mhgu_hd_candidates(self, appid: str) -> dict:
+        return await self._upscalers_call("mhgu_hd_candidates", str(appid))
+
+    async def install_upscaler_mhgu_hd(self, appid: str, path: str) -> dict:
+        return await self._upscalers_job("mhgu_hd", str(appid), "mhgu_hd_install", str(path))
+
+    async def remove_upscaler_mhgu_hd(self, appid: str) -> dict:
+        return await self._upscalers_call("remove_mhgu_hd", str(appid))
 
     async def add_upscaler_mod(self, appid: str, path: str, password: str | None = None) -> dict:
         result = await self._upscalers_call("add_mod", str(appid), str(path), str(password) if password else None)
@@ -1683,8 +1863,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
         return result
 
     async def verify_upscaler(self, appid: str) -> dict:
+        inbox = self._health_inbox
         result = await self._upscalers_call("verify", str(appid))
         _upscalers_journal("INFO", "verify", appid=str(appid), result=result.get("result"))
+        if inbox is self._health_inbox and result.get("result") in ("broken", "loaded", "active"):
+            self._health_signal("scaler_" + result["result"])
         return result
 
     async def capture_upscaler_frame(self, appid: str) -> dict:
@@ -1702,22 +1885,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def refresh_framegen_engine(self, engine: str, apply: bool = False) -> dict:
         return await self._upscalers_call("refresh_engine", engine, apply)
 
-    async def get_lsfg_status(self) -> dict:
-        return await self._upscalers_call("lsfg_status")
+    async def get_lsfg_status(self, fresh: bool = False) -> dict:
+        return await self._upscalers_call("lsfg_status", fresh)
 
     async def install_lsfg(self) -> dict:
         result = await self._upscalers_call("lsfg_install")
         _upscalers_journal("INFO", "lsfg_install", installed=result.get("installed"), dll=bool(result.get("dll")))
         return result
 
-    async def adopt_foreign_lsfg(self) -> dict:
-        result = await self._upscalers_call("lsfg_adopt_foreign")
-        _upscalers_journal("INFO", "lsfg_adopt_foreign", installed=result.get("installed"))
-        return result
-
     async def restore_foreign_lsfg(self) -> dict:
         result = await self._upscalers_call("lsfg_restore_foreign")
-        _upscalers_journal("INFO", "lsfg_restore_foreign", foreign=result.get("foreign"))
+        _upscalers_journal("INFO", "lsfg_restore_foreign", backup=result.get("foreign_backup"))
         return result
 
     async def adopt_foreign_upscaler(self, appid: str) -> dict:
@@ -1730,6 +1908,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
         _upscalers_journal("INFO", "restore_foreign", appid=str(appid), restored=",".join(result["restored"])[:300])
         return result
 
+    async def remove_external_upscaler_mod(self, appid: str, mod_id: str) -> dict:
+        result = await self._upscalers_call("remove_external_mod", str(appid), str(mod_id))
+        _upscalers_journal("INFO", "remove_external_mod", appid=str(appid), mod=result["id"], items=len(result["removed"]))
+        return result
+
+    async def restore_external_upscaler_mod(self, appid: str, copy: str) -> dict:
+        result = await self._upscalers_call("restore_external_mod", str(appid), str(copy))
+        _upscalers_journal("INFO", "restore_external_mod", appid=str(appid), mod=result["id"])
+        return result
+
     async def uninstall_lsfg(self) -> dict:
         result = await self._upscalers_call("lsfg_uninstall")
         _upscalers_journal("INFO", "lsfg_uninstall")
@@ -1740,14 +1928,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
         _upscalers_journal("INFO", "lsfg_game", appid=str(appid), profile=result.get("profile"))
         return result
 
-    async def get_mako_status(self, appid: str | None = None) -> dict:
-        return await self._upscalers_call("mako_status", str(appid) if appid is not None else None)
+    async def get_mako_status(self, appid: str | None = None, check: str | None = None) -> dict:
+        return await self._upscalers_call("mako_status", str(appid) if appid is not None else None,
+                                          check if check in ("lsfg4", "mako4") else None)
 
     async def install_mako(self, line: int = 4) -> dict:
         return await self._upscalers_call("mako5_install" if line == 5 else "mako_install")
-
-    async def dismiss_mako_notice(self) -> dict:
-        return await self._upscalers_call("mako_dismiss_notice")
 
     async def set_mako_game(self, appid: str, config: dict | None = None) -> dict:
         return await self._upscalers_call("mako_game", str(appid), config)
@@ -1766,9 +1952,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
         _upscalers_journal("INFO", "key", appid=str(appid), action=str(action))
         return result
 
-    async def get_upscalers_job(self) -> dict | None:
+    async def get_upscalers_job(self, job_id: str | None = None) -> dict | None:
         service = getattr(self, "_upscaler_service", None)
-        return service.job() if service is not None else None
+        return service.job(job_id) if service is not None else None
 
     async def cancel_upscalers_job(self) -> dict | None:
         service = getattr(self, "_upscaler_service", None)
@@ -2059,6 +2245,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 schedule=asyncio.get_running_loop().call_later,
                 cancel=lambda handle: handle.cancel(),
                 on_change=self._game_freeze_changed,
+                ledger=game_freeze.LEDGER,
             )
             self._freezer = freezer
         return freezer
@@ -2069,14 +2256,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if diary is not None:
             diary.write("INFO", "games", event, **fields)
 
+    def _freeze_unsupported(self) -> bool:
+        # Validated on x86 handhelds only: on ARM the game runs under FEX and its process tree is unverified.
+        if getattr(self, "_freeze_on_arm", None) is None:
+            self._freeze_on_arm = device_tree.is_arm()
+        return self._freeze_on_arm
+
     async def pause_theme_game(self, appid, ms) -> bool:
         """A theme's menus are over the running game: it freezes until `ms` from now (game_freeze), renewed by
         calling again. Shortcut ids come as decimal strings."""
         self._init()
-        # Validated on x86 handhelds only: on ARM the game runs under FEX and its process tree is unverified.
-        if getattr(self, "_freeze_on_arm", None) is None:
-            self._freeze_on_arm = device_tree.is_arm()
-        if self._freeze_on_arm:
+        if self._freeze_unsupported():
             return False
         try:
             return self._game_freezer().pause(appid, ms)
@@ -2088,6 +2278,19 @@ class Plugin(AmbientRpc, HudV2Rpc):
         freezer = getattr(self, "_freezer", None)
         if freezer is not None:
             freezer.resume()
+
+    async def hold_theme_games(self, appids, ms) -> dict:
+        """The background games a theme keeps frozen to switch between them, renewed by calling again; an empty
+        list thaws them. `memory` tells the theme whether another game fits."""
+        self._init()
+        if self._freeze_unsupported():
+            return {"supported": False, "frozen": [], "memory": None}
+        try:
+            frozen = self._game_freezer().hold(appids, ms)
+        except Exception as error:  # noqa: BLE001
+            decky.logger.warning("Game hold failed (%s)", type(error).__name__)
+            frozen = []
+        return {"supported": True, "frozen": [str(appid) for appid in frozen], "memory": game_freeze.available_memory()}
 
     async def get_theme_protondb(self, appid) -> dict:
         """ProtonDB's rating for a theme's details: its API answers only its own site (CORS)."""
@@ -2237,7 +2440,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
             and (targets := getattr(self, "_tdp_targets", None)) is not None
             else {}
         )
-        self._save()
+        if module_id == "power":
+            self._tdp_handing_back = disabled
+        self._save_or_retry()
         if (
             module_id == "power"
             and not disabled
@@ -2257,12 +2462,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 await self._apply_charge_limit_intent(charge_generation)
             self._sync_sampler()
             return {"disabled": self._user_disabled_all()}
+        if module_id == "power":
+            if not disabled:
+                self._tdp_yielded = False
         early_release = None
         if module_id == "power" and disabled and self._power_uses_levels():
             # The level's ceilings must be gone before the CPU window and GPU clock
             # re-apply on the same nodes, or they would adopt them as their baseline.
             early_release = bool(await self._offload_call(self._restore_power_handoff))
         self._reapply_all()
+        if module_id == "power" and not disabled:
+            await self._take_tdp_if_hhd_manages()
         if module_id == "system" and disabled:
             self._publish_charge_limit_handoff(self._charge_limit_generation)
             await self._release_gpu_clock("module-disabled")
@@ -2309,11 +2519,25 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     async def check_update(self, force: bool = False) -> dict:
         self._init()
-        return await asyncio.to_thread(self_updater.check, force)
+        inbox = self._health_inbox
+        result = await asyncio.to_thread(self_updater.check, force)
+        if inbox is self._health_inbox and isinstance(result, dict) and not result.get("cached"):
+            if result.get("error") and not getattr(self, "_update_check_failed", False):
+                self._health_signal("panel_update_check_failed")
+            self._update_check_failed = bool(result.get("error"))
+        return result
 
     async def install_update(self) -> dict:
         self._init()
-        return await asyncio.to_thread(self_updater.install)
+        inbox = self._health_inbox
+        result = await asyncio.to_thread(self_updater.install)
+        if inbox is self._health_inbox and isinstance(result, dict) and result.get("message") != "no_asset":
+            self._health_signal("panel_update_staged" if result.get("ok") else "panel_update_install_failed")
+        return result
+
+    async def _retire_older_copies(self) -> None:
+        for older in await asyncio.to_thread(self_updater.retire_older_copies, self._decky_plugins_root()):
+            decky.logger.warning("Older copy retired: v%s in %s", older["version"], older["folder"])
 
     async def restart_loader(self) -> None:
         # Fire-and-forget: restarts Decky to load the just-installed files.
@@ -2362,6 +2586,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             **inventory,
             "health": self._theme_health_summary(),
             "catalog": self._theme_catalog_summary(),
+            "channels": self._theme_channels().diagnostics(),
         }
 
     def _theme_catalog_summary(self) -> dict:
@@ -2433,6 +2658,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "other_active_targets": other_targets,
         }
 
+    def _installed_theme_versions(self) -> dict[str, str]:
+        versions = {theme["name"]: theme["version"] for theme in self._installed_theme_inventory()["installed"]}
+        unmarked = theme_packages.unmarked_gallery_version(Path(self._themes_root()))
+        if unmarked:
+            versions["Hooandee Gallery"] = unmarked
+        return {name: version.removeprefix("v") for name, version in versions.items()}
+
     def _theme_early_installs(self) -> dict[str, str]:
         """Installed theme name to the early version it was installed as."""
         try:
@@ -2502,6 +2734,173 @@ class Plugin(AmbientRpc, HudV2Rpc):
     def _ui_diagnostics_snapshot(self) -> list[dict]:
         return [{key: entry[key] for key in ("area", "code", "count")} for entry in self._ui_diagnostics()]
 
+    def _configured_analytics_token(self) -> str | None:
+        if self._analytics_disabled or os.getenv("PDC_ANALYTICS_OPT_IN", "1") != "1":
+            return None
+        token = os.getenv("PDC_POSTHOG_PROJECT_TOKEN", "__PDC_PROJECT_TOKEN__")
+        return token if re.fullmatch(r"phc_[a-zA-Z0-9_-]+", token) else None
+
+    def _analytics_token(self) -> str | None:
+        return self._configured_analytics_token() if self._analytics_allowed else None
+
+    def _analytics_lock(self):
+        if self._analytics_setting_lock is None:
+            self._analytics_setting_lock = asyncio.Lock()
+        return self._analytics_setting_lock
+
+    def _enable_analytics(self):
+        if self._configured_analytics_token() and not self._analytics_allowed:
+            self._update_check_failed = False
+            self._tdp_alert = None
+            self._analytics_loop = asyncio.get_running_loop()
+            self._health_inbox = _HealthInbox(self._drain_health)
+            self._analytics_allowed = True
+
+    async def freeze_lost_copies(self) -> dict:
+        """Called by the interface as it starts, which proves Decky routes to this process."""
+        outcome = await asyncio.to_thread(plugin_copies.freeze_older_copies)
+        if outcome:
+            decky.logger.warning("Older Panel copies still running: %s", json.dumps(outcome, sort_keys=True))
+            if "frozen_with_lock" in outcome.values():
+                pixel_transport.discard_lock()
+            self._reapply_all()
+        return {str(pid): result for pid, result in outcome.items()}
+
+    async def product_analytics_enabled(self) -> bool:
+        if self._analytics_allowed is None and self._configured_analytics_token():
+            async with self._analytics_lock():
+                if self._analytics_allowed is None:
+                    marker = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "analytics-disabled"
+                    try:
+                        await asyncio.to_thread(marker.lstat)
+                    except FileNotFoundError:
+                        self._enable_analytics()
+                        from analytics_queue import AnalyticsQueue
+                        queue = AnalyticsQueue(marker.parent)
+                        if await asyncio.to_thread(queue.path.is_dir):
+                            token = self._analytics_token()
+                            if token and self._analytics_task is None:
+                                self._analytics_task = asyncio.create_task(
+                                    self._deliver_product_events(token, [], time.time())
+                                )
+                    except OSError:
+                        return False
+                    else:
+                        self._analytics_allowed = False
+        return self._analytics_token() is not None
+
+    async def product_analytics_pending_disable(self) -> bool:
+        return self._analytics_pending_disable
+
+    async def set_product_analytics(self, enabled: bool) -> bool:
+        if type(enabled) is not bool:
+            raise ValueError("invalid_preference")
+        async with self._analytics_lock():
+            marker = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "analytics-disabled"
+            if not enabled:
+                self._analytics_allowed = False
+                self._stop_analytics()
+                self._analytics_pending_disable = True
+                from analytics_queue import AnalyticsQueue
+                try:
+                    await asyncio.to_thread(marker.touch, mode=0o600)
+                finally:
+                    await asyncio.to_thread(AnalyticsQueue(marker.parent).clear)
+            else:
+                if not self._configured_analytics_token():
+                    return False
+                if self._analytics_allowed is False or await asyncio.to_thread(os.path.lexists, marker):
+                    from analytics_queue import AnalyticsQueue
+                    await asyncio.to_thread(AnalyticsQueue(marker.parent).clear)
+                await asyncio.to_thread(marker.unlink, missing_ok=True)
+                self._enable_analytics()
+                # Cancellation before the first coroutine step skips its finally block.
+                if self._analytics_task is not None and self._analytics_task.cancelled():
+                    self._analytics_task = None
+            self._analytics_pending_disable = False
+            return self._analytics_token() is not None
+
+    def _health_signal(self, signal: str, event: str = "health_signal") -> None:
+        inbox = self._health_inbox
+        if inbox is not None:
+            inbox.post(signal, event)
+
+    def _drain_health(self, inbox):
+        if inbox is not self._health_inbox:
+            return
+        with inbox.lock:
+            pending, inbox.pending = inbox.pending, []
+        for signal, event, observed_at in pending:
+            self._queue_health(signal, observed_at, event)
+
+    def _queue_health(self, signal: str, observed_at: float | None = None, event: str = "health_signal") -> None:
+        if self._analytics_disabled or not self._analytics_loop:
+            return
+        if self._health_pending is None:
+            self._health_pending = []
+            self._health_timer = self._analytics_loop.call_later(2, self._flush_health)
+        pending = self._health_pending
+        if len(pending) < 32 and (event == "game_context" or not pending or pending[-1][:2] != (event, signal)):
+            pending.append((event, signal, observed_at if observed_at is not None else time.time()))
+        if signal == "panel_update_staged" and self._health_timer:
+            self._health_timer.cancel()
+            self._flush_health()
+
+    def _flush_health(self) -> None:
+        self._health_timer = None
+        if self._analytics_task is not None or not self._health_pending:
+            return
+        now = time.time()
+        events = [[event, key, round((now - at) * 1000)]
+                  for event, key, at in self._health_pending]
+        self._health_pending = None
+        self._queue_product_events(events)
+
+    async def record_product_events(self, events: list) -> str:
+        if not await self.product_analytics_enabled():
+            return "disabled"
+        return self._queue_product_events(events)
+
+    def _queue_product_events(self, events: list) -> str:
+        token = self._analytics_token()
+        if not token or not isinstance(events, list) or not 0 < len(events) <= 32:
+            return "disabled"
+        if self._analytics_task is not None:
+            if self._deferred_analytics is None:
+                self._deferred_analytics = (events, time.time())
+                return "queued"
+            return "busy"
+        self._analytics_task = asyncio.create_task(self._deliver_product_events(token, events, time.time()))
+        return "queued"
+
+    async def _deliver_product_events(self, token: str, events: list, now: float) -> None:
+        def load():
+            from product_analytics import start
+            return start(decky.DECKY_PLUGIN_SETTINGS_DIR, token, self._themes_root(),
+                         getattr(getattr(self, "_device", None), "key", None),
+                         getattr(self, "_running_version", None),
+                         getattr(getattr(self, "_store", None), "missing_at_load", False))
+
+        try:
+            if self._product_analytics is None:
+                self._product_analytics = await asyncio.to_thread(load)
+            if not events:
+                self._product_analytics.sender.wake()
+                return
+            await self._product_analytics.deliver(events, now)
+        except Exception:
+            if self._product_analytics is None:
+                self._analytics_disabled = True
+        finally:
+            self._analytics_task = None
+            if self._health_pending and not self._health_timer and not self._analytics_disabled:
+                self._flush_health()
+            if self._analytics_task is None and self._deferred_analytics:
+                pending, at = self._deferred_analytics
+                self._deferred_analytics = None
+                if self._analytics_token() == token:
+                    self._analytics_task = asyncio.create_task(self._deliver_product_events(token, pending, at))
+
     async def record_ui_event(self, area: str, action: str, detail: str = "", ok: bool = True) -> bool:
         diary = journal.active
         if diary is None:
@@ -2553,7 +2952,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     def _new_theme_remote_service(self) -> theme_remote.ThemeRemoteService:
         channel = _OFFICIAL_THEME_CHANNEL
-        transport = theme_transport.ThemeHttpTransport(channel.pages_base_url)
+        transport = theme_transport.ThemeHttpTransport(
+            channel.pages_base_url, logger=decky.logger,
+            stopping=lambda: not getattr(self, "_theme_accepting_work", True),
+        )
         cache = theme_remote.ThemeCatalogCacheStore(
             os.path.join(
                 decky.DECKY_PLUGIN_SETTINGS_DIR,
@@ -2628,6 +3030,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return {"ok": False, "code": "invalid_descriptor", "theme_id": theme_id}
 
         def prepare() -> dict:
+            if self._theme_channels().lists(theme_id):
+                raise theme_remote.ThemeRemoteError("publication_changed", "The signed list decides for this theme")
             service = self._remote_themes()
             return service.prepare_install(
                 theme_id,
@@ -2636,6 +3040,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 self._theme_receipts_path(),
             )
 
+        inbox = self._health_inbox
         try:
             result = await self._offload_theme_call(prepare)
             self._remember_prepared_theme(result, early=False)
@@ -2647,6 +3052,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return {"ok": False, "code": error.code, "theme_id": theme_id, "reason": reason}
         except theme_remote.ThemeRemoteError as error:
             decky.logger.warning("Remote theme prepare rejected (%s)", error.code)
+            if error.code == "publication_changed" and inbox is self._health_inbox:
+                self._health_signal("theme_publication_changed")
             return {"ok": False, "code": error.code, "theme_id": theme_id}
         except Exception as error:  # noqa: BLE001
             decky.logger.error("Remote theme prepare failed: %s", type(error).__name__)
@@ -2661,6 +3068,122 @@ class Plugin(AmbientRpc, HudV2Rpc):
         except Exception as error:  # noqa: BLE001
             decky.logger.error("Early theme discovery failed: %s", type(error).__name__)
             return {"status": "recoverable-failure", "code": "invalid_descriptor", "retryable": True}
+
+    def _theme_channels(self) -> theme_channels.ThemeChannelService:
+        service = getattr(self, "_theme_channel_service", None)
+        if service is None:
+            settings = decky.DECKY_PLUGIN_SETTINGS_DIR
+            base = _OFFICIAL_THEME_CHANNEL.pages_base_url
+            service = self._theme_channel_service = theme_channels.ThemeChannelService(
+                base,
+                transport=theme_transport.ThemeHttpTransport(base, logger=decky.logger),
+                remote=self._remote_themes(),
+                connect=connect_client.ConnectClient(_CONNECT_ORIGIN, os.path.join(settings, _CONNECT_SESSION_FILE)),
+                choices=release_channels.ChannelChoices(os.path.join(settings, _THEME_CHANNELS_FILE)),
+                newest=release_channels.NewestList(
+                    os.path.join(settings, _THEME_RELEASES_FILE), base, release_signature.RELEASE_KEYS,
+                ),
+                record=theme_access.AccessRecord(os.path.join(settings, _THEME_ACCESS_FILE)),
+                keeps=theme_keeps.ThemeKeeps(os.path.join(settings, _THEME_KEEPS_FILE), os.path.join(settings, _THEME_COPIES_DIR)),
+                panel_version=read_version,
+                installed=self._installed_theme_versions,
+            )
+        return service
+
+    async def _connect_call(self, action: str, call) -> dict:
+        self._init()
+        try:
+            answer = await self._offload_channel_call(lambda: call(self._theme_channels())) or {}
+            # Asked every few seconds while the person is on their phone: only the end of it is worth a line.
+            if answer.get("linked") is not False:
+                decky.logger.info("Connect %s ok%s", action, f" ({answer['access']})" if "access" in answer else "")
+            return {"ok": True, **answer}
+        except connect_client.ConnectError as error:
+            decky.logger.info("Connect %s refused (%s, reference %s)", action, error.code, error.reference)
+            return {"ok": False, "code": error.code, "retryAfter": error.retry_after}
+        except Exception as error:  # noqa: BLE001
+            decky.logger.error("Connect %s failed: %s", action, type(error).__name__)
+            return {"ok": False, "code": "unavailable", "retryAfter": None}
+
+    async def check_theme_channels(self, force: bool = False) -> dict:
+        self._init()
+        try:
+            answer = await self._offload_channel_call(lambda: self._theme_channels().check(force is True))
+        except Exception as error:  # noqa: BLE001
+            decky.logger.error("Theme channel check failed: %s", type(error).__name__)
+            return {"status": "unavailable", "code": "invalid_descriptor"}
+        # Apart, so a Connect that does not answer never holds the themes back.
+        executor = getattr(self, "_theme_channel_executor", None)
+        if executor is not None:
+            executor.submit(self._theme_channels().close_pending)
+        return answer
+
+    async def review_theme_access(self) -> bool:
+        """Whether the early builds on this device may stay. True when the answer may have changed."""
+        self._init()
+        try:
+            return await self._offload_channel_call(lambda: self._theme_channels().review())
+        except Exception as error:  # noqa: BLE001
+            decky.logger.error("Theme access review failed: %s", type(error).__name__)
+            return False
+
+    async def set_theme_channel(self, theme_id: str, channel: str) -> dict:
+        self._init()
+        if not isinstance(theme_id, str) or not isinstance(channel, str):
+            return {"ok": False, "code": "invalid_descriptor"}
+        try:
+            await self._offload_theme_call(lambda: self._theme_channels().choose(theme_id, channel))
+            return {"ok": True}
+        except (ValueError, OSError) as error:
+            decky.logger.warning("Theme channel not saved: %s", type(error).__name__)
+            return {"ok": False, "code": "invalid_descriptor"}
+
+    async def prepare_channel_theme_install(self, theme_id: str, expected_version: str) -> dict:
+        """Installs the build the theme's channel points at, from Pages or, when it is early, from Connect."""
+        self._init()
+        if (
+            not isinstance(theme_id, str) or _SAFE_THEME_ID.fullmatch(theme_id) is None
+            or not isinstance(expected_version, str) or _STABLE_THEME_VERSION.fullmatch(expected_version) is None
+        ):
+            return {"ok": False, "code": "invalid_descriptor"}
+        try:
+            result, early = await self._offload_channel_call(lambda: self._theme_channels().prepare_install(
+                theme_id, expected_version, self._themes_root(), self._theme_receipts_path(),
+            ))
+            self._remember_prepared_theme(result, early=early)
+            return result
+        except theme_packages.ThemePackageError as error:
+            reason = _theme_package_reason(error)
+            decky.logger.warning("Channel theme install rejected (%s: %s)", error.code, reason)
+            return {"ok": False, "code": error.code, "reason": reason}
+        except theme_remote.ThemeRemoteError as error:
+            decky.logger.warning(
+                "Channel theme install rejected (%s, reference %s)",
+                error.code, getattr(error.__cause__, "reference", None),
+            )
+            return {"ok": False, "code": error.code}
+        except Exception as error:  # noqa: BLE001
+            decky.logger.error("Channel theme install failed: %s", type(error).__name__)
+            return {"ok": False, "code": "install_failed"}
+
+    async def get_connect_access(self, theme_id: str) -> dict:
+        if not isinstance(theme_id, str) or _SAFE_THEME_ID.fullmatch(theme_id) is None:
+            return {"ok": False, "code": "unsupported_theme"}
+        return await self._connect_call("access", lambda channels: {"access": channels.access(theme_id)})
+
+    async def start_connect_link(self) -> dict:
+        self._init()
+        name = getattr(self._device, "display_name", None) or "Panel de Control"
+        return await self._connect_call("link", lambda channels: channels.start_link(name))
+
+    async def check_connect_link(self) -> dict:
+        return await self._connect_call("link", lambda channels: {"linked": channels.finish_link()})
+
+    async def cancel_connect_link(self) -> dict:
+        return await self._connect_call("link", lambda channels: channels.cancel_link())
+
+    async def unlink_connect(self) -> dict:
+        return await self._connect_call("unlink", lambda channels: channels.unlink())
 
     async def early_theme_archive_folder(self) -> str:
         """Where the zip picker opens: the user's Downloads folder, else their home."""
@@ -2684,6 +3207,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 self._themes_root(),
                 self._theme_receipts_path(),
                 catalog_id=catalog_id,
+                accepts=self._theme_channels().accepts,
             )
 
         try:
@@ -2972,7 +3496,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         """Last resort after Steam's TerminateApp left a game running: TERM, then KILL, its reaper tree only."""
         self._init()
         try:
-            result = await asyncio.to_thread(game_force_close.force_close, appid)
+            with self._game_freezer().closing(appid):
+                result = await asyncio.to_thread(game_force_close.force_close, appid)
         except Exception as error:  # noqa: BLE001
             decky.logger.warning("Force close failed (%s)", type(error).__name__)
             result = {"result": "failed", "code": type(error).__name__}
@@ -3037,6 +3562,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def get_device(self) -> dict:
         self._init()
         d = asdict(self._device)
+        if isinstance(getattr(self, "_controller_backend", None), controller_factory.DeckBackend):
+            d["selective_paddles"] = True
         # Show the REAL silicon name (cached in _init) rather than the hardcoded table
         # value, which can drift per unit/variant (e.g. Legion Go 2 = "Ryzen Z2
         # Extreme", not the Ally X's "Ryzen AI Z2 Extreme"). Falls back to the table
@@ -3276,38 +3803,26 @@ class Plugin(AmbientRpc, HudV2Rpc):
         snapshot). Falls back to saving the bundle on disk if the network send fails.
         Returns {ok, code, issue_url} or {ok:false, error, saved_path}."""
         self._init()
-        home, hostname = self._redact_ids()
-        report_kind = self._report_kind(context)
+        home, hostname = await asyncio.to_thread(self._redact_ids)
         try:
             bundle = await self._build_report_bundle(categories, text, home, hostname, context)
         except Exception as e:  # noqa: BLE001
             decky.logger.error("report bundle failed: %s", e)
-            bundle = report_collector.build_bundle(
-                app=_REPORT_APP, categories=categories, text=text,
-                environment={}, capabilities={},
-                state={
-                    "auto_tdp": {
-                        "schema": 1,
-                        "error": "bundle_incomplete",
-                    },
-                },
-                report_ui=context.get("report_ui") if isinstance(context, dict) else None,
-                stores={}, logs=[],
-                kind=report_kind,
-                home=home, hostname=hostname,
+            bundle = await asyncio.to_thread(
+                self._assemble_report, categories, text, home, hostname, context,
             )
             bundle["error"] = "bundle_incomplete"
-        # The POST is a blocking urllib call (up to 20s on a dead network); run it
-        # off the event loop so the auto-TDP loop and other RPCs don't stall.
-        res = await asyncio.get_running_loop().run_in_executor(
-            None, lambda: report_client.submit(_REPORT_SERVICE_URL, bundle)
-        )
+        return await asyncio.to_thread(self._send_report, bundle)
+
+    @staticmethod
+    def _send_report(bundle: dict) -> dict:
+        from pdc_report import client
+
+        res = client.submit(_REPORT_SERVICE_URL, bundle)
         if res.get("ok"):
             decky.logger.info("report sent: %s", res.get("code"))
             return {"ok": True, "code": res["code"], "issue_url": res.get("issue_url")}
-        path = report_client.save_local(
-            getattr(decky, "DECKY_PLUGIN_LOG_DIR", "."), bundle
-        )
+        path = client.save_local(getattr(decky, "DECKY_PLUGIN_LOG_DIR", "."), bundle)
         decky.logger.warning(
             "report send failed (%s); saved to %s", res.get("error"), path
         )
@@ -3340,6 +3855,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         it to the collector for assembly + redaction. Each state fetch is guarded so
         a single failing subsystem never blocks the report."""
         loop = asyncio.get_running_loop()
+        report_collector = await asyncio.to_thread(importlib.import_module, "pdc_report.collector")
 
         async def _safe(coro):
             try:
@@ -3403,7 +3919,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "ui_diagnostics": self._ui_diagnostics_snapshot(),
             "kiosk": self._kiosk_report_state(),
         }
-        logs = report_collector.tail_logs(
+        logs = await asyncio.to_thread(
+            report_collector.tail_logs,
             getattr(decky, "DECKY_PLUGIN_LOG_DIR", ""), home=home, hostname=hostname
         )
         if self._report_kind(context) == "bug":
@@ -3453,23 +3970,47 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 hostname=hostname,
             ),
         )
-        diary = await loop.run_in_executor(None, self._journal_report)
-        return report_collector.build_bundle(
+        return await asyncio.to_thread(
+            self._assemble_report, categories, text, home, hostname, context,
+            states=states, logs=logs, kernel=kernel, sysfs=snapshot,
+        )
+
+    def _assemble_report(self, categories, text, home, hostname, context, *, states=None, **diagnostics) -> dict:
+        from pdc_report import collector
+
+        if states is None:
+            states = {"auto_tdp": {"schema": 1, "error": "bundle_incomplete"}}
+            diagnostics = {"environment": {}, "capabilities": {}, "stores": {}, "logs": []}
+        else:
+            diagnostics.update(
+                environment=self._report_environment(context),
+                capabilities=collector.capabilities_from(states),
+                stores=self._report_stores(),
+                journal=self._journal_report(),
+            )
+        if self._analytics_token():
+            try:
+                from product_analytics import report_reference
+                client = self._product_analytics
+                reference = client.support_ref if client else report_reference(decky.DECKY_PLUGIN_SETTINGS_DIR)
+                if reference:
+                    diagnostics["environment"]["support_ref"] = reference
+                    delivery = client.last_delivery if client else None
+                    if delivery:
+                        diagnostics["environment"]["analytics_last_session"] = delivery[0]
+                        diagnostics["environment"]["analytics_environment"] = delivery[1]
+            except Exception:
+                pass
+        return collector.build_bundle(
             app=_REPORT_APP,
             categories=categories,
             text=text,
             kind=self._report_kind(context),
             report_ui=context.get("report_ui") if isinstance(context, dict) else None,
-            environment=self._report_environment(context),
-            capabilities=report_collector.capabilities_from(states),
             state=states,
-            stores=self._report_stores(),
-            logs=logs,
-            journal=diary,
-            kernel=kernel,
-            sysfs=snapshot,
             home=home,
             hostname=hostname,
+            **diagnostics,
         )
 
     @staticmethod
@@ -3574,6 +4115,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         ]
         values = state.get("values")
         values = values if isinstance(values, dict) else {}
+        colors = model.get("colors")
+        colors = colors if isinstance(colors, dict) else {}
         conflict = getattr(self, "_hud_conflict", None)
         conflict = conflict if isinstance(conflict, dict) else {}
         diagnostics = {
@@ -3584,6 +4127,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "position": model.get("position"),
             "item_count": len(items),
             "metric_ids": metric_ids,
+            "fps_colors_split": (
+                colors["fpsLabel"] != colors["fps"]
+                if "fps" in metric_ids and "fpsLabel" in colors and "fps" in colors
+                else None
+            ),
             "pdc_metric_ids": [
                 metric_id for metric_id in metric_ids
                 if metric_id in mangohud_config.PDC_IDS
@@ -3610,6 +4158,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "reload_delivery": getattr(self, "_hud_last_delivery", "unknown"),
             "unobserved_reloads": int(getattr(self, "_hud_unobserved_reloads", 0)),
             "power_source": getattr(self, "_hud_power_source", None),
+            "cpu_temp_sources": self._fan_reader.cpu_temp_sources(),
             "conflict": bool(state.get("conflict") or conflict),
             "conflict_reason": conflict.get("reason"),
             "shutdown": bool(getattr(self, "_hud_shutdown", False)),
@@ -3643,7 +4192,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
                         "set_available": bool(brightness.get("set_available", False)),
                     },
                 }
+                for key in ("adaptive_available", "adaptive"):
+                    if isinstance(brightness.get(key), bool):
+                        frontend["brightness"][key] = brightness[key]
         screen = self._screen_sleep
+        hdr = getattr(getattr(self, "_hdr_backend", None), "last_transition", None)
+        if hdr:
+            backend = {**backend, "hdr": hdr}
         return {"backend": backend, "frontend": frontend,
                 "screen_off": {"supported": screen.supported, "asleep": screen.asleep,
                                "detail": screen.detail, "gamescope": screen.version}}
@@ -3721,14 +4276,18 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     def _safe_controller_config(self) -> dict:
         try:
-            return self._controller_backend.get_config()
+            config = self._controller_backend.get_config()
         except Exception:  # noqa: BLE001
-            return {}
+            config = {}
+        if getattr(self, "_controller_boot_result", None):
+            return {**config, "boot_recovery": self._controller_boot_result}
+        return config
 
     def _run_capture(self, cmd) -> str | None:
         """Run a diagnostic command and return its stdout (or None). Root + a clean
         env (the frozen runtime's LD_LIBRARY_PATH breaks system binaries). Guarded."""
-        return report_collector.capture_command(cmd, env=controller_detect.clean_env())
+        from decky_diagnostics import capture_command
+        return capture_command(cmd, env=controller_detect.clean_env())
 
     # Steam client settings that change Big Picture's layout (a Home theme broke for
     # many users with Home → «Fondo ampliado» = `library_home_big_art` on, and no
@@ -3769,6 +4328,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
     def _report_environment(self, context=None) -> dict:
         """Host identity + versions. Serials are deliberately NOT read (and any
         serial-like field is scrubbed downstream)."""
+        from pdc_report import collector as report_collector
         os_name = self._os_name
         kernel = None
         try:
@@ -3833,6 +4393,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "color": _rj("color.json"),
             "audio": _rj("audio.json"),
             "controller_remap": _rj("controller_remap.json"),
+            "deck_paddles": _rj("deck_paddles.json"),
             "telemetry": _rj("telemetry.json"),
         }
 
@@ -3845,30 +4406,64 @@ class Plugin(AmbientRpc, HudV2Rpc):
     # daemon re-grabs the pad would freeze the QAM). All offloaded via _offload_call.
     async def get_controller_config(self) -> dict:
         self._init()
+        if isinstance(self._controller_backend, controller_factory.DeckBackend):
+            return await self._offload_controller_action_call(self._sync_deck_paddles)
         return await self._offload_call(
             lambda: self._controller_backend.get_config(self._current_appid))
 
     async def set_controller_button(self, source: str, targets: list,
                                     scope: str = "global", appid=None) -> dict:
-        """Remap one extra button in a scope (global / a game; InputPlumber only,
-        no-op on others). Editing tracks the applied set so the game-change re-apply
-        can tell whether anything changed."""
+        """Remap one extra button in the global or current game profile."""
         self._init()
+        if isinstance(self._controller_backend, controller_factory.DeckBackend):
+            return await self._edit_deck_paddles(scope, appid, source=source, targets=targets)
         scope = self._resolve_scope(scope, appid)  # game+no-appid → global; pins _current_appid
         if scope is None:
             return await self._offload_call(
                 lambda: self._controller_backend.get_config(self._current_appid))
-        cfg = await self._offload_call(
+        return await self._change_remap(
             lambda: self._controller_backend.set_button(source, targets, scope, appid))
+
+    async def _change_remap(self, change):
+        cfg = await self._offload_call(change)
         self._last_controller_overrides = self._controller_backend.effective_overrides(
             self._current_appid)
+        self._sync_mute_key()
         return cfg
+
+    async def _change_deck_paddles(self, change, allowed):
+        cfg = await self._offload_controller_action_call(
+            lambda: change() if self._module_enabled("mandos") and allowed()
+            else self._controller_backend.get_config(self._current_appid))
+        self._sync_mute_key()
+        return cfg
+
+    async def _edit_deck_paddles(self, scope, appid, **edit):
+        return await self._change_deck_paddles(
+            lambda: self._controller_backend.edit(self._current_appid, scope, appid, **edit),
+            lambda: scope in ("global", "game"))
+
+    def _sync_mute_key(self) -> None:
+        watch = self._mute_key
+        needed = (not self._shutting_down and self._module_enabled("mandos")
+                  and mute_key.wanted(self._controller_backend.effective_overrides(self._current_appid)))
+        if needed == (watch is not None):
+            return
+        if watch is not None:
+            watch.stop.set()
+        self._mute_key = mute_key.MuteKey() if needed else None
+        if needed:
+            self._mute_key.start()
 
     async def set_controller_follow_global(self, follow: bool, appid) -> dict:
         """Toggle a game between its own remap and following the global one, keeping
         its stored overrides (never deletes). Seeds from global on "use own" if it has
         none, then re-applies the now-effective profile (InputPlumber only)."""
         self._init()
+        if isinstance(self._controller_backend, controller_factory.DeckBackend):
+            return await self._change_deck_paddles(
+                lambda: self._controller_backend.follow(str(appid), bool(follow)),
+                lambda: appid is not None and str(appid) == self._current_appid)
         if appid is not None:
             appid = str(appid)
             self._set_current_appid(appid)
@@ -3913,17 +4508,53 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._controller_action_inflight = False
 
     async def reset_controller(self, scope: str = "global", appid=None) -> dict:
-        """Reset a scope's remap to the device default (InputPlumber; no-op on others)."""
+        """Reset a scope's remap to the device default."""
         self._init()
+        if isinstance(self._controller_backend, controller_factory.DeckBackend):
+            return await self._edit_deck_paddles(scope, appid, reset=True)
         scope = self._resolve_scope(scope, appid)
         if scope is None:
             return await self._offload_call(
                 lambda: self._controller_backend.get_config(self._current_appid))
-        cfg = await self._offload_call(
+        return await self._change_remap(
             lambda: self._controller_backend.reset(scope, appid))
-        self._last_controller_overrides = self._controller_backend.effective_overrides(
-            self._current_appid)
-        return cfg
+
+    def _sync_deck_paddles(self):
+        backend = self._controller_backend
+        try:
+            backend.sync(self._current_appid, self._module_enabled("mandos") and not self._shutting_down)
+        except Exception:
+            decky.logger.exception("Could not reconcile Deck shortcuts")
+        return backend.get_config(self._current_appid)
+
+    def _start_legion_controller_recovery(self):
+        if (
+            self._device.key == "legion_go_2" and self._os_id == "steamos"
+            and isinstance(self._controller_backend, controller_factory.IpBackend)
+            and self._module_enabled("mandos") and self._support_clock() < 90
+        ):
+            self._controller_boot_task = asyncio.create_task(self._recover_legion_controller())
+
+    async def _recover_legion_controller(self) -> None:
+        def allowed():
+            return (
+                not self._shutting_down and self._current_appid is None
+                and self._module_enabled("mandos") and self._support_clock() < 90
+            )
+
+        try:
+            await asyncio.sleep(max(0, 30 - self._support_clock()))
+            result = await legion_boot.recover(allowed)
+            if result == "composite_returned" and not self._shutting_down:
+                self._last_controller_overrides = None
+                self._reapply_controller()
+        except Exception as error:  # noqa: BLE001
+            result = type(error).__name__
+        self._controller_boot_result = result
+        self._log_controller_event({
+            "operation": "boot_recovery", "result": result,
+            "ok": result in ("present", "skipped", "composite_returned"),
+        })
 
     def _reapply_controller(self) -> None:
         """On a game change, load the effective InputPlumber profile for the running
@@ -3931,6 +4562,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
         (following global, or the same profile) never touches the daemon and can't
         race its own re-grab on game launch. Offloaded (dbus + YAML subprocess). No-op
         on HHD/none (effective_overrides returns None)."""
+        self._sync_mute_key()
+        backend = self._controller_backend
+        if isinstance(backend, controller_factory.DeckBackend):
+            if not self._shutting_down:
+                self._submit_offloaded(self._ensure_controller_action_executor(), self._sync_deck_paddles)
+            return
         if not self._module_enabled("mandos"):
             return
         ov = self._controller_backend.effective_overrides(self._current_appid)
@@ -4046,7 +4683,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
         # HUD first: if its worker is restarting, nothing has been forgotten yet.
         await self._hud_call(lambda: self._hud.forget_game(appid))
         for store in self._scoped_stores():
-            store.forget_game(appid)
+            if isinstance(store, controller_factory.DeckBackend):
+                await self._offload_controller_action_call(lambda store=store: store.forget_game(appid))
+            elif store is self._color:
+                await self._offload_call(lambda: self._color.forget_game(appid))
+            else:
+                store.forget_game(appid)
         if appid == self._current_appid:
             self._reapply_all()
         return await self.list_game_profiles()
@@ -4055,8 +4697,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._init()
         hhd_present = self._controller_backend.manager == controller_detect.HHD
         # Only read HHD state when HHD is the active manager (its API is local).
-        state = self._hhd_tdp_client.read_state() if hhd_present else None
-        out = controller_conflict.assess(state, self._tdp_supported())
+        state = await asyncio.to_thread(self._hhd_tdp_client.read_state) if hhd_present else None
+        out = controller_conflict.assess(state, await asyncio.to_thread(self._tdp_supported))
         out["hhd_present"] = hhd_present
         return out
 
@@ -4139,10 +4781,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             json.dumps(event, sort_keys=True, separators=(",", ":")),
         )
 
-    def _restore_steamdeck_ppt(self, preserve_ownership=False) -> bool:
-        marker = self._settings.get("steamdeck_ppt_previous")
-        if marker is None:
-            return True
+    def _write_steamdeck_ppt_back(self, marker) -> bool:
         restore = getattr(self._tdp_backend, "restore_ppt", None)
         if not callable(restore):
             self._steamdeck_ppt_recovery_blocked = True
@@ -4157,6 +4796,25 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if not result.ok:
             self._steamdeck_ppt_recovery_blocked = True
             self._record_steamdeck_ppt("restore", False, result.reason or "restore_failed")
+            return False
+        return True
+
+    def _restore_steamdeck_ppt(self, preserve_ownership=False) -> bool:
+        marker = self._settings.get("steamdeck_ppt_previous")
+        if marker is None:
+            return True
+        store = self._tdp_profiles
+        if not store.readable():
+            return False
+        source = self._kept_source()
+        if store.power_tracked and not store.owes(source):
+            self._drop_steamdeck_ppt()
+            return True
+        own = (store.loan(source) or {}).get("own")
+        if own:
+            marker = dict(zip(("slow", "fast"), own[1:]))
+        # In a game Steam manages, the rails are already Steam's.
+        if not self._steam_owns_game_power() and not self._write_steamdeck_ppt_back(marker):
             return False
         if preserve_ownership:
             self._steamdeck_ppt_recovery_blocked = False
@@ -4186,18 +4844,26 @@ class Plugin(AmbientRpc, HudV2Rpc):
         return state["status"] in {"unavailable", "unsupported"}
 
     def _restore_steamdeck_startup_ppt(self) -> bool:
+        if self._tdp_profiles.power_borrowed:
+            source, reading, rails = self._look_at_power()
+            if self._chosen_since_return_began(source, reading, rails):
+                self._settle_power(source)
         return self._restore_steamdeck_ppt(
             preserve_ownership=self._steamdeck_ppt_probe_pending()
         )
 
     def _prepare_steamdeck_ppt(self, command):
-        if not self._steamdeck_ppt_supported():
-            return None
         advanced = "pl3" in command.requested
+        if not self._steamdeck_ppt_supported():
+            if advanced and callable(getattr(self._tdp_backend, "ppt_capability", None)):
+                return "capability_unavailable"
+            return None
         if advanced:
             if getattr(self, "_steamdeck_ppt_recovery_blocked", False):
-                failure = getattr(self, "_steamdeck_ppt_last_failure", None) or {}
-                return failure.get("reason", "recovery_blocked")
+                if (self._settings.get("steamdeck_ppt_previous") is None
+                        or not self._restore_steamdeck_ppt(preserve_ownership=True)):
+                    failure = getattr(self, "_steamdeck_ppt_last_failure", None) or {}
+                    return failure.get("reason", "recovery_blocked")
             if self._settings.get("steamdeck_ppt_previous") is None:
                 snapshot = self._tdp_backend.capture_ppt()
                 if not isinstance(snapshot, dict):
@@ -4212,7 +4878,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     self._save()
                 except Exception as error:  # noqa: BLE001
                     self._settings["steamdeck_ppt_previous"] = None
-                    self._steamdeck_ppt_recovery_blocked = True
+                    # No write occurred. A later request must capture and persist anew.
                     reason = f"snapshot_persist_{type(error).__name__}"
                     self._record_steamdeck_ppt("capture", False, reason)
                     return reason
@@ -4254,7 +4920,268 @@ class Plugin(AmbientRpc, HudV2Rpc):
             else self._restore_steamdeck_ppt()
         )
 
+    # ---- What Panel owes the machine, for each place it keeps a power ------
+    def _keeps_power_per_source(self) -> bool:
+        return bool(getattr(self._tdp_backend, "power_per_source", False))
+
+    def _kept_source(self) -> str:
+        """Where the power now in the chip is kept: one place for both sources in most machines."""
+        return _power_source() if self._keeps_power_per_source() else "charger"
+
+    def _look_at_power(self) -> tuple:
+        """The power source, what the chip shows and the machine's rails, None when they cannot be told."""
+        source, observation = self._kept_source(), self._observe_tdp_sync()
+        rails, reading = self._machine_power_rails(observation), self._power_reading(observation)
+        self._power_look = observation, rails
+        if self._kept_source() != source:
+            self._power_unread = True  # the charger moved: it could be either's
+            return source, None, None
+        return source, reading, rails
+
+    def _power_reading(self, observation) -> list | None:
+        rails = observation.surfaces.get(self._tdp_backend.name, {})
+        reading = {rail: reading.applied_w for rail, reading in rails.items()}
+        return [self._tdp_backend.read_profile(), reading] if any(reading.values()) else None
+
+    def _own_power(self, source) -> tuple | None:
+        store = self._tdp_profiles
+        here = (store.loan(source) or {}).get("own"), store.seen(source)
+        elsewhere = [loan.get("own") for name, loan in store.loans.items() if store.owes(name)]
+        own = next(filter(None, (*here, *elsewhere, *map(store.seen, ("charger", "battery")))), None)
+        return tuple(own) if own else self._tdp_backend.factory_power()
+
+    def _chosen_since_return_began(self, source, reading, rails) -> bool:
+        """Whether someone chose the power in the chip. A return stopped halfway leaves each limit as Panel's or the
+        machine's own, and SteamOS may have lifted them all meanwhile."""
+        store = self._tdp_profiles
+        loan = store.loan(source) or {}
+        panel = loan.get("panel")
+        if not store.owes(source) or panel is None or reading is None:
+            return False
+        if reading[0] not in (None, panel[0], loan.get("mode"), loan.get("panel_mode")):
+            return True
+        if any(rails and list(rails) == other.get("own") for name, other in store.loans.items() if name != source):
+            return False  # some firmware takes along what the other source had
+        rails_of = ("pl1", "pl2", "pl3")
+        own, in_custom = (dict(zip(rails_of, known or ())) for known in (self._own_power(source), loan.get("in_custom")))
+        written = self._tdp_last_written or {}
+        return any(
+            watts not in (None, own.get(rail), in_custom.get(rail), written.get(rail), panel[1].get(rail, watts))
+            for rail, watts in reading[1].items()
+        ) and not (
+            (loan.get("giving") or not loan.get("own")) and self._steam_lifted_power(None) is not False
+        )
+
+    def _begin_return(self) -> bool:
+        """Noted before anything is written: stopped halfway, what the chip shows tells whether it is still Panel's.
+        False: someone has chosen another power, which stays."""
+        store = self._tdp_profiles
+        if not store.power_borrowed:
+            return True
+        self._note_power_left_behind()
+        source, reading, rails = self._look_at_power()
+        if self._chosen_since_return_began(source, reading, rails):
+            self._tdp_backend.disown()
+            self._settle_power(source)
+            return False
+        if store.owes(source):
+            store.lend(source, giving=True, panel=store.loan(source).get("panel") or reading)
+        return True
+
+    def _give_power_back(self) -> bool:
+        """Not every backend restores the power it found, so it is written here when still missing."""
+        if getattr(self, "_tdp_backend", None) is None:
+            return True
+        store, source = self._tdp_profiles, self._kept_source()
+        if self._tdp_yielded or not store.owes(source):
+            return True
+        loan = store.loan(source)
+        if not self._write_power_back(source, self._own_power(source), loan.get("mode")):
+            if self._kept_source() == source:
+                self._power_back_retry_at = time.monotonic() + _POWER_BACK_RETRY_S
+            return False
+        self._note_power_back(source)
+        return True
+
+    def _note_power_back(self, source) -> None:
+        store, observation = self._tdp_profiles, self._observe_tdp_sync()
+        rails = self._machine_power_rails(observation)
+        if self._kept_source() != source:
+            return
+        if self._awaits_charger_limits(source, observation):
+            store.lend(source, giving=True, panel=self._power_reading(observation))
+            return
+        own = rails or self._own_power(source)
+        if own:
+            store.see(source, own)
+            store.give_back(source, own, store.loan(source).get("mode"), _current_boot_id())
+        else:
+            store.settle(source)
+        self._panel_left = None
+        if not store.power_borrowed:
+            self._drop_steamdeck_ppt()
+
+    def _settle_power(self, *sources) -> None:
+        self._tdp_profiles.settle(*sources)
+        if not self._tdp_profiles.power_borrowed:
+            self._panel_left = None
+            self._drop_steamdeck_ppt()
+
+    def _awaits_charger_limits(self, source, observation) -> bool:
+        """The firmware raises its limits a while after the charger is plugged in."""
+        limits = observation.surfaces.get(self._tdp_backend.name, {})
+        return _power_source() == "charger" and any(
+            limits[rail].max_w is not None and limits[rail].max_w < watts
+            for rail, watts in zip(("pl1", "pl2", "pl3"), self._own_power(source) or ()) if rail in limits
+        )
+
+    def _write_power_back(self, source, rails, firmware_profile=None) -> bool:
+        backend = self._tdp_backend
+        if getattr(backend, "unit", "W") != "W":
+            return True
+        if not self._game_power_write_allowed():
+            return False  # Steam's while that game runs: owed until it closes
+        current, panel_mode = backend.read_profile(), (self._tdp_profiles.loan(source) or {}).get("panel_mode")
+        if current not in (None, _CUSTOM_MODE, panel_mode):
+            # Someone chose this mode since; written again it also lifts a cap Panel left in the chip.
+            return not self._tdp_rewrite_after_hold_release or bool(backend.set_profile(current))
+        # The rails go first: a named mode refuses them, and Panel's would be waiting in the custom one.
+        named = firmware_profile not in (None, _CUSTOM_MODE)
+        in_custom = named and (self._tdp_profiles.loan(source) or {}).get("in_custom")
+        # From one named mode to another, the custom one was never touched.
+        untouched = named and not in_custom and current not in (None, _CUSTOM_MODE)
+        written = untouched or self._write_rails_back(source, in_custom or rails)
+        if in_custom and not written:
+            self._write_rails_back(source, in_custom)  # the last chance: a named mode takes no rails
+        if self._kept_source() != source:
+            return False
+        if named:
+            if backend.set_profile(firmware_profile):
+                return bool(backend.disown())
+            if firmware_profile in backend.profile_choices():
+                return False  # its watts alone are not the mode it had
+        return written and bool(backend.disown())
+
+    def _write_rails_back(self, source, rails) -> bool:
+        backend, in_chip = self._tdp_backend, self._machine_power_rails(self._observe_tdp_sync())
+        if self._kept_source() != source:
+            return False
+        in_place = in_chip == tuple(rails or ()) and backend.read_profile() in (None, _CUSTOM_MODE)
+        if not rails or (not self._tdp_rewrite_after_hold_release and in_place):
+            return True
+        mode = "estable" if len(set(rails)) == 1 else "custom"
+        found = dict(zip(("pl1", "pl2", "pl3"), rails))
+        levels = {**found, **backend.physical_levels({**found, "mode": mode})}
+        result = self._apply_tdp_targets(levels, _power_source() == "charger", False, giving_back=source)
+        decky.logger.info("TDP power given back ok=%s power=%s", result.ok, list(rails))
+        return bool(result.ok and (result.applied_w is not None or not (backend.readback and backend.tells_power)))
+
+    def _note_rails_in_custom(self, source, rails) -> bool:
+        store = self._tdp_profiles
+        try:
+            if store.owes(source) and not store.loan(source).get("in_custom"):
+                store.lend(source, needed=True, in_custom=rails)
+        except OSError:
+            return False
+        return True
+
+    def _note_source_crossed(self, source) -> None:
+        """The charger moved during a write: Panel's watts may be in both sources, or in part of each."""
+        store, now = self._tdp_profiles, self._kept_source()
+        if now == source or not store.power_borrowed:
+            return
+        _source, reading, rails = self._look_at_power()
+        self._power_half_written = True
+        untouched = self._untouched_rails(now, rails)
+        if not store.owes(now):
+            self._owe_unseen_source(now, untouched, rails and reading)
+        self._panel_left = now, None
+
+    def _untouched_rails(self, source, rails) -> list | None:
+        """What the chip shows, when neither Panel's writes nor the other power source can have left it there."""
+        loans = self._tdp_profiles.loans
+        others = [loan for name, loan in loans.items() if name != source]
+        panels = {watts for loan in loans.values() for watts in (loan.get("panel") or (None, {}))[1].values()}
+        written = self._watts_before_start if self._tdp_last_written is None else self._tdp_last_written.values()
+        if not rails or written is None:
+            return None
+        # Some firmware takes along what the other source had, as far as each limit goes.
+        taken = [{*panels, *written, *(loan["own"][rail] for loan in others if loan.get("own"))} for rail in range(3)]
+        left_there = any if self._power_half_written else all
+        return None if left_there(
+            any(ours in (watts, top) and watts >= ours for watts in theirs - {None})
+            for ours, theirs, top in zip(rails, taken, self._power_tops())
+        ) else list(rails)
+
+    def _owe_unseen_source(self, source, own=None, panel=None) -> None:
+        """Panel's watts reached a power source before Panel could note what it had: an earlier look knows better."""
+        store = self._tdp_profiles
+        own = own or store.seen(source)
+        mode = next((loan.get("mode") for loan in store.loans.values()), None)
+        store.settle(source)
+        store.lend(source, own=list(own) if own else None, mode=mode, panel=panel)
+        self._panel_shown = None
+
+    def _track_panel_power(self, observation) -> None:
+        """Some firmware keeps one power for the charger and another for the battery: Panel's stays in the one left behind."""
+        source = self._kept_source()
+        if self._panel_left and self._panel_left[0] == source:
+            self._panel_left = source, self._power_reading(observation)
+            if self._machine_power_rails(observation):
+                self._panel_shown = source
+
+    def _note_power_left_behind(self) -> None:
+        store, here = self._tdp_profiles, self._kept_source()
+        if self._power_own_shown != here:
+            self._power_own_shown = None
+        if self._panel_left and self._panel_left[0] != here:
+            source, reading = self._panel_left
+            if store.owes(source):
+                store.lend(source, panel=reading)  # unread, it is still Panel's
+            self._panel_left = None
+        owed = [store.loan(source) for source in store.loans if store.owes(source)]
+        if owed and self._keeps_power_per_source() and not store.owes(here) and not self._power_own_shown:
+            source, reading, _rails = self._look_at_power()
+            if reading and any(reading == loan.get("panel") for loan in owed):
+                self._owe_unseen_source(source, panel=reading)
+            elif reading:
+                self._power_own_shown = source  # from here on, the same watts as Panel's are someone's choice
+
+    def _finish_power_back(self) -> None:
+        """With Panel out of the way: returns what is still owed where the machine is now."""
+        store, now = self._tdp_profiles, time.monotonic()
+        store.save_pending()
+        self._note_power_left_behind()
+        source, reading, rails = self._look_at_power()
+        trusted = self._machine_power_trusted()
+        loan = store.loan(source)
+        if not store.owes(source):
+            if rails and trusted:
+                store.see(source, rails)
+            if loan and rails != tuple(loan["own"]) and not self._steam_release_until and self._steam_lifted_power(None):
+                store.settle(source)  # someone's maximum: SteamOS only answers after being announced
+            return
+        if now < max(self._steam_release_until, self._power_back_retry_at) or self._tdp_yielded or self._desktop_power_active():
+            return
+        # Written again unseen, it could undo what someone else chooses.
+        if (loan.get("giving") and self._power_unread) or (
+            not trusted and reading and self._chosen_since_return_began(source, reading, rails)
+        ):
+            return
+        if loan.get("giving") and loan.get("own") and rails and self._awaits_charger_limits(source, self._observe_tdp_sync()):
+            return
+        if self._tdp_control_on():
+            self._settle_machine_power(True, read_on_ac())
+        else:
+            self._restore_power_handoff()
+
     def _restore_power_handoff(self, preserve_ownership=False) -> bool | None:
+        try:
+            return self._hand_power_back(preserve_ownership)
+        finally:
+            self._tdp_handing_back = False
+
+    def _hand_power_back(self, preserve_ownership) -> bool | None:
         if self._capped_ryzenadj_max() is not None:
             backend = self._tdp_backend
             if not getattr(backend, "has_capped_transaction", False):
@@ -4267,14 +5194,32 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return bool(trace_tdp_operation(backend, "release", backend.release))
         if self._monitor_only_power_fans():
             return True
+        store = self._tdp_profiles
+        if not preserve_ownership:
+            self._begin_return()  # before the release, which moves the power by itself
         hardware_released = self._release_tdp_hardware(preserve_ownership)
         if hardware_released is not True:
+            if hardware_released is False:
+                if self._low_battery_sidecar_active() or getattr(self._tdp_backend, "safety_locked", False):
+                    # These still have to move the power by themselves.
+                    self._forget_return_began()
+                else:
+                    self._power_back_retry_at = time.monotonic() + _POWER_BACK_RETRY_S
             return hardware_released
-        return (
-            self._restore_hhd_tdp(preserve_ownership=True)
-            if preserve_ownership
-            else self._restore_hhd_tdp()
-        )
+        if preserve_ownership:
+            return self._restore_hhd_tdp(preserve_ownership=True)
+        to_hhd = self._settings.get("hhd_tdp_prev") is True
+        given_back = self._give_power_back()
+        if not self._restore_hhd_tdp():
+            return False
+        if to_hhd and not given_back:
+            store.settle()  # the power is Handheld Daemon's to set now
+        return given_back or to_hhd
+
+    def _forget_return_began(self) -> None:
+        source = self._kept_source()
+        if self._tdp_profiles.owes(source):
+            self._tdp_profiles.lend(source, giving=None, panel=None)
 
     # ---- TDP conflict + master switch --------------------------------------
     def _game_power_ownership_supported(self):
@@ -4337,6 +5282,21 @@ class Plugin(AmbientRpc, HudV2Rpc):
         return {**state, "supported": supported,
                 "reset_pending": getattr(self, "_game_power_reset", None) is not None,
                 "auto_fps_cap": self._auto_steam_fps_cap_state()}
+
+    def _steam_powers_game(self, appid, own_profile):
+        """For a game that is no longer the running one. `own_profile`: whether it had its own in Steam."""
+        if appid is None or not self._game_power_ownership_supported():
+            return False
+        return (self._power_ownership.explicit_owner(appid) or ("steam" if own_profile else "pdc")) == "steam"
+
+    def _steam_owns_game_power(self):
+        """Settled on Steam, not just forbidden to Panel while something else finishes."""
+        return (
+            self._tdp_device_allows_control()
+            and not getattr(self, "_game_power_context_transition", False)
+            and getattr(self, "_game_power_reset", None) is None
+            and self._game_power_owner_state()["owner"] == "steam"
+        )
 
     def _game_power_write_allowed(self):
         return (
@@ -4595,6 +5555,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._tdp_reconcile_memory = ReconcileMemory()
         self._tdp_status, self._tdp_reason = "unverifiable", "game_power_owner"
         self._record_tdp_transition("game-power-owner", action="ownership")
+        if owner == "steam":
+            await self._announce_tdp_choice()
         return {**self._game_power_owner_state(), "ok": True, "detail": ""}
 
     async def update_game_steam_setting(self, appid, expected_revision, control_id, value):
@@ -4606,9 +5568,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if appid is None or str(appid) != self._current_appid:
             return {**self._game_power_owner_state(), "ok": False, "detail": "stale_context"}
         try:
-            self._power_ownership.set_steam_setting(
+            await self._offload_call(lambda: self._power_ownership.set_steam_setting(
                 appid, expected_revision, control_id, value
-            )
+            ))
         except (OwnershipConflict, OSError, ValueError) as error:
             decky.logger.warning("Steam setting intent save failed: %s", type(error).__name__)
             return {**self._game_power_owner_state(), "ok": False,
@@ -4649,7 +5611,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             await self._offload_call(self._capped_tdp_owner_clear)
         if self._os_id != "anatase":
             return False
-        hhd_present = self._controller_backend.manager == controller_detect.HHD
+        hhd_present = self._hhd_present()
         if not hhd_present:
             self._tdp_external_owner = False
             return False
@@ -4687,35 +5649,6 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return primary_recovered
         if not getattr(self._tdp_backend, "safety_locked", False):
             return True
-        if managing is True:
-            relinquish = getattr(self._tdp_backend, "relinquish_ownership", None)
-            if callable(relinquish):
-                try:
-                    result = await self._offload_call(
-                        lambda: trace_tdp_operation(
-                            self._tdp_backend, "relinquish", relinquish,
-                        )
-                    )
-                except Exception as error:  # noqa: BLE001
-                    decky.logger.warning(
-                        "Interrupted TDP ownership relinquish failed: %s",
-                        type(error).__name__,
-                    )
-                else:
-                    ok = bool(isinstance(result, dict) and result.get("ok"))
-                    detail = (
-                        result.get("detail")
-                        if isinstance(result, dict)
-                        else "invalid response"
-                    )
-                    log = decky.logger.info if ok else decky.logger.warning
-                    log("Interrupted TDP ownership relinquish: %s", detail)
-                    if ok and not getattr(
-                        self._tdp_backend,
-                        "safety_locked",
-                        False,
-                    ):
-                        return True
         reason = "external owner" if managing is True else "ownership unconfirmed"
         decky.logger.warning(
             "Interrupted TDP transaction recovery deferred: %s",
@@ -4747,19 +5680,21 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def get_tdp_conflict(self) -> dict:
         """External managers and observed service presence, not exclusive ownership."""
         self._init()
-        hhd_present = self._controller_backend.manager == controller_detect.HHD
+        hhd_present = self._hhd_present()
         hhd_call = (
             self._offload_call(self._hhd_tdp_client.current_tdp_enable)
             if hhd_present
             else asyncio.sleep(0, result=False)
         )
-        managing, powerstation, steamos_manager = await asyncio.gather(
+        plugins, managing, powerstation, steamos_manager = await asyncio.gather(
+            self._offload_call(self._read_tdp_rival_plugins),
             hhd_call,
             self._offload_call(self._powerstation_detector.tdp_active),
             self._offload_call(self._steamos_manager_detector.active)
             if self._device.key == "rog_ally"
             else asyncio.sleep(0, result=False),
         )
+        self._tdp_rival_plugins = plugins
         if self._os_id == "anatase":
             self._tdp_external_owner = (
                 managing is not False if hhd_present else False
@@ -4769,12 +5704,14 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "hhd_managing": bool(managing),
             "powerstation_active": bool(powerstation),
             "steamos_manager_active": steamos_manager,
+            "plugins": plugins,
         }
 
     async def take_tdp_control(self) -> dict:
         """Hand HHD's TDP module over to us (reversible), saving its previous value.
         ok only when the echo confirms it's off."""
         self._init()
+        self._hhd_retaken = False
         if self._capped_ryzenadj_max() is not None:
             return {"ok": False, "hhd_managing": False,
                     "detail": "Disable other TDP managers before enabling Panel"}
@@ -4830,7 +5767,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         else:
             recovered = True
         result = (
-            await self._apply_tdp_now("take-control")
+            await self._apply_take_control()
             if recovered
             else TdpResult(
                 self._tdp_profiles.effective(self._current_appid)["pl1"],
@@ -4853,6 +5790,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             managing = restore.get("hhd_managing")
             if managing is None:
                 managing = False
+            if managing:
+                self._tdp_profiles.settle()  # the power is Handheld Daemon's to set now
             if restore.get("ok"):
                 detail = result.detail
             elif restore.get("hardware_ok"):
@@ -4867,6 +5806,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._remember_hhd_takeover(True)
         return {"ok": True, "hhd_managing": False}
 
+    async def _apply_take_control(self):
+        # A newer apply (startup, game change) can supersede this one; handing the
+        # TDP back to HHD for that would leave Panel locked out until the next load.
+        for _ in range(_TAKE_CONTROL_ATTEMPTS):
+            result = await self._apply_tdp_now("take-control")
+            if result.detail != "stale-generation":
+                break
+        return result
+
     def _remember_hhd_takeover(self, taken: bool) -> None:
         if self._settings.get("hhd_tdp_takeover") is taken:
             return
@@ -4876,22 +5824,28 @@ class Plugin(AmbientRpc, HudV2Rpc):
         except Exception:  # noqa: BLE001
             decky.logger.warning("HHD takeover choice not saved")
 
-    async def _resume_hhd_takeover(self) -> None:
-        if (
-            self._settings.get("hhd_tdp_takeover") is not True
-            or not self._tdp_control_on()
-            or self._controller_backend.manager != controller_detect.HHD
-        ):
-            return
+    async def _resume_hhd_takeover(self) -> bool:
+        if self._settings.get("hhd_tdp_takeover") is True:
+            return await self._take_tdp_if_hhd_manages()
+        return False
+
+    async def _take_tdp_if_hhd_manages(self) -> bool:
+        """Whether it was tried, not whether it worked."""
+        if not self._tdp_control_on() or not self._hhd_present():
+            return False
         try:
             managing = await self._offload_call(self._hhd_tdp_client.current_tdp_enable)
             if managing is not True:
-                return
-            result = await self.take_tdp_control()
+                return False
         except Exception as error:  # noqa: BLE001
-            decky.logger.warning("HHD TDP takeover not resumed: %s", type(error).__name__)
-            return
-        decky.logger.info("HHD TDP takeover resumed ok=%s", result.get("ok"))
+            decky.logger.warning("HHD TDP state unavailable: %s", type(error).__name__)
+            return False
+        try:
+            result = await self.take_tdp_control()
+            decky.logger.info("HHD TDP takeover ok=%s", result.get("ok"))
+        except Exception as error:  # noqa: BLE001
+            decky.logger.warning("HHD TDP takeover failed: %s", type(error).__name__)
+        return True
 
     def _restore_hhd_tdp_status(self, preserve_ownership=False) -> dict:
         """Return HHD to its previous tdp_enable if we took it. Idempotent. Clears the
@@ -4996,16 +5950,6 @@ class Plugin(AmbientRpc, HudV2Rpc):
             if capped and self._tdp_backend.safety_locked:
                 if not await self._offload_call(self._recover_tdp_runtime_transaction):
                     return False
-            if callable(getattr(self._tdp_backend, "resume_ownership", None)):
-                resume_cancelled = threading.Event()
-                try:
-                    await self._offload_call(
-                        lambda: self._recover_tdp_runtime_transaction(
-                            resume_control=True, resume_cancelled=resume_cancelled,
-                        )
-                    )
-                finally:
-                    resume_cancelled.set()
             if not await self._probe_tdp_backend(force=True):
                 return False
             if self._low_battery_hold_recovery_pending:
@@ -5020,8 +5964,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 )
                 if not recovered:
                     return False
+        self._tdp_handing_back = not enabled
         self._settings["tdp_control_enabled"] = enabled
-        self._save()
+        self._save_or_retry()
         if not enabled:
             self._remember_hhd_takeover(False)
             requested = (
@@ -5189,7 +6134,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def _recover_gpd_fan(self) -> None:
         if (
             getattr(self._fan_ctrl, "supported", False)
-            or getattr(self._device, "key", None) != "gpd_win_mini_2025"
+            or getattr(self._device, "key", None) not in gpd_recovery.RECOVERY_KEYS
         ):
             return
         try:
@@ -5271,6 +6216,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
     _REPORT_EC_PROBE_KEYS = frozenset({"onexplayer_3"})
 
     def _report_sysfs_snapshot(self, home, hostname) -> dict:
+        from pdc_report import collector as report_collector
         probe = None
         if (getattr(getattr(self, "_device", None), "key", None) in self._REPORT_EC_PROBE_KEYS
                 and not os.path.exists("/sys/kernel/debug/ec/ec0/io")
@@ -5327,10 +6273,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         cached = getattr(self, "_ps5_rival_cache", None)
         if cached is not None and now - cached[0] < _PS5_RIVAL_RECHECK_S:
             return cached[1]
-        names = {
-            plugin["name"]
-            for plugin in report_collector.decky_plugins(str(self._decky_plugins_root()))["plugins"]
-        }
+        from decky_diagnostics import decky_plugins
+        names = {plugin["name"] for plugin in decky_plugins(str(self._decky_plugins_root()))["plugins"]}
         rival = next((name for name in _PS5_RIVAL_PLUGINS if name in names), None)
         self._ps5_rival_cache = (now, rival)
         return rival
@@ -5703,6 +6647,29 @@ class Plugin(AmbientRpc, HudV2Rpc):
         event loop after the apply took ownership — race-free (see _ensure_fan_loop)."""
         self._offload(self._reapply_fans_sync, done=self._after_fan_reapply)
 
+    def _restore_lost_fan_curve(self, now=None) -> None:
+        """Write the curve again when the driver dropped it. Each loss soon after the last one waits
+        longer, so Panel does not fight another program over the fans. Losses that follow Panel's own
+        profile writes are no fight: written again at once, without counting."""
+        now = _monotonic() if now is None else now
+        lost = getattr(self._fan_ctrl, "curve_lost", None)
+        own = profile_writes.count() != self._fan_curve_profile_writes
+        if not callable(lost) or (now < self._fan_curve_retry_at and not own):
+            return
+        if not self._module_enabled("fanControl") or self._firmware_mode() != _CUSTOM_MODE:
+            return
+        if not lost() and not self._fan_curve_owed:
+            return
+        if own:
+            decky.logger.info("Fan curve dropped by Panel's own profile change: writing it again")
+            self._reapply_fans_sync()
+            return
+        again = now - self._fan_curve_restored_at < _FAN_CURVE_LOST_AGAIN_S
+        self._fan_curve_wait_s = min(self._fan_curve_wait_s * 2, _FAN_CURVE_MAX_WAIT_S) if again else _FAN_CURVE_WAIT_S
+        self._fan_curve_restored_at, self._fan_curve_retry_at = now, now + self._fan_curve_wait_s
+        decky.logger.info("Fan curve not in place: writing it again (next check in %ss)", self._fan_curve_wait_s)
+        self._reapply_fans_sync()
+
     def _after_fan_reapply(self) -> None:
         self._ensure_fan_loop()
         self._ps5_fan_retries = 0
@@ -5737,6 +6704,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
         Guarded: a bad fan apply must never brick load.
         """
+        self._fan_curve_profile_writes = profile_writes.count()
         if self._monitor_only_power_fans():
             return True
         try:
@@ -5791,6 +6759,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     if not self._arm_fremont_fan_handoff_marker():
                         self._log_fan_transition(mode, ok=False, detail="handoff_marker")
                         return False
+                    self._fan_curve_owed = True
                     res = self._fan_ctrl.apply_curve_all(points)
             elif preset == "auto" or not profile["points"]:
                 mode = "auto"
@@ -5801,11 +6770,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 if not self._arm_fremont_fan_handoff_marker():
                     self._log_fan_transition(mode, ok=False, detail="handoff_marker")
                     return False
+                self._fan_curve_owed = True
                 res = self._fan_ctrl.apply_curve_all(points)
             # A malformed response (None / {} / no "ok") is not success, so reset_ok
             # can't ride a bad re-apply.
             confirmed = bool(res.get("ok")) if isinstance(res, dict) else False
             self._fan_apply_confirmed = confirmed
+            self._fan_curve_owed = points is not None and not confirmed
             self._log_fan_transition(
                 mode,
                 ok=confirmed,
@@ -5834,9 +6805,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
             by_channel = None
         else:
             mode = "split_curve"
+            self._fan_curve_owed = True
             res = self._fan_ctrl.apply_curves(by_channel)
         confirmed = bool(res.get("ok")) if isinstance(res, dict) else False
         self._fan_apply_confirmed = confirmed
+        self._fan_curve_owed = by_channel is not None and not confirmed
         self._log_fan_transition(
             mode,
             ok=confirmed,
@@ -5913,6 +6886,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             # lands in a newer kernel). Flag it so the UI can say control will work
             # once SteamOS updates — and offer the opt-in EC path meanwhile.
             "kernel_pending": self._fan_kernel_pending(),
+            "kernel_locked": not hw_state.get("supported", False) and legion_ec.fan_table_locked(),
             # Active firmware mode governing the fan; None = custom / no firmware modes.
             "firmware_mode": (fw if (fw := self._firmware_mode()) != _CUSTOM_MODE else None),
             "has_firmware_modes": bool(self._firmware_choices()),
@@ -6184,7 +7158,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         failed response is not success."""
         self._init()
         try:
-            res = await self._offload_call(self._fan_ctrl.restore_auto)
+            ctrl = self._fan_ctrl
+            res = await self._offload_call(getattr(ctrl, "release_for_reset", ctrl.restore_auto))
             released = bool(res.get("ok")) if isinstance(res, dict) else False
         except Exception:  # noqa: BLE001
             released = False
@@ -6192,6 +7167,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
         # reading the state back. reset_ok requires BOTH the release and the re-apply.
         reapplied = await self._offload_call(self._reapply_fans_sync)
         self._ensure_fan_loop()
+        ctrl = self._fan_ctrl
+        confirm = getattr(ctrl, "reset_confirmed", None) if getattr(ctrl, "owns_jupiter", False) else None
+        if released and reapplied and callable(confirm):
+            for attempt in range(5):
+                if await self._offload_call(confirm) and ctrl is self._fan_ctrl:
+                    break
+                if attempt < 4:
+                    await asyncio.sleep(0.5)
+            else:
+                reapplied = False
         state = await self._fan_curve_state_offloop()
         state["reset_ok"] = released and bool(reapplied)
         return state
@@ -6443,13 +7428,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._init()
         return {
             "telemetry_enabled": bool(self._settings.get("telemetry_enabled", True)),
-            "tdp_supported": self._tdp_supported(),
+            "tdp_supported": await asyncio.to_thread(self._tdp_supported),
             "fan_supported": bool(self._fan_ctrl.supported),
             "auto_tdp_active": bool(
                 self._current_appid is not None
                 and self._module_enabled("autoTdp")
                 and self._tdp_profiles.auto_tdp(self._current_appid)
-                and self._auto_tdp_supported()
+                and await asyncio.to_thread(self._auto_tdp_supported)
             ),
         }
 
@@ -6846,6 +7831,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         reason = str(reason)
         if reason in ("auto-ui-floor", "auto-focus-floor", "auto-game-exit"):
             return False
+        if reason == "guard" and self._current_appid is None:
+            return False
         responsive_hold = self._ui_active or self._auto_focus_hold_active
         return bool(
             responsive_hold
@@ -7195,6 +8182,18 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "reason": "ok",
         }
 
+    def _auto_draw_w(self, power):
+        """APU draw comparable with the setpoint, or None when it is not one."""
+        if getattr(self._tdp_backend, "unit", "W") != "W":
+            return None
+        source = getattr(self._power_reader, "apu_power_source", None)
+        if not callable(source):
+            return None
+        try:
+            return power.get("watts") if source() else None
+        except OSError:
+            return None
+
     async def _auto_tick(self):
         async def inactive(reason):
             await self._sync_auto_stats_reader(False)
@@ -7289,12 +8288,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
             and sample_at == self._auto_last_sample_at
         ):
             return self._auto_status
+        if reading.get("reason") == "fps_stale" and controller.awaiting_sample():
+            return self._auto_status
         if reading.get("reason") == "ok":
             self._auto_last_sample_at = sample_at
         decision = controller.step(
             fps=reading.get("fps"),
             signal_reason=reading.get("reason", "fps_unavailable"),
             gpu_busy=power.get("gpu_busy"),
+            draw_w=self._auto_draw_w(power),
         )
         self._auto_setpoint = decision.setpoint
         self._record_auto_status(decision, reading)
@@ -7378,6 +8380,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 self._offer_pdc_refresh()
                 await self._measured_power_tick()
                 await self._auto_tick()
+                await self._announce_tdp_choice()
                 self._auto_last_tick_at = _monotonic()
                 self._auto_last_error = None
             except asyncio.CancelledError:
@@ -7413,13 +8416,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
             primary = observation.surfaces.get(observation_backend.name, {})
             primary_rail = getattr(observation_backend, "primary_rail", "pl1")
             primary_reading = primary.get(primary_rail)
-            applied = (
-                primary_reading.applied_w
-                if primary_reading is not None
-                else None
-            )
+            applied = self._confirmed_watts(primary_reading)
+        peak = self._game_power_peak.get("sample")
         return {
             "watts": pr["watts"],
+            **({"game_peak": peak} if peak else {}),
             "gpu_busy": pr["gpu_busy"],
             "auto_tdp": auto,
             "setpoint": setpoint,
@@ -7444,16 +8445,19 @@ class Plugin(AmbientRpc, HudV2Rpc):
             context_appid is not _RPC_CONTEXT_UNSET
             and not self._scope_context_is_current(scope, appid, context_appid)
         ):
-            return {"auto_tdp": auto_tdp}
+            return {"auto_tdp": auto_tdp, "ok": False}
         if not self._auto_tdp_supported():
             return {"auto_tdp": False}
         if not self._tdp_control_on():
-            return {"auto_tdp": auto_tdp}
+            return {"auto_tdp": auto_tdp, "ok": False}
         if not self._game_power_write_allowed():
             if scope == "global":
                 self._tdp_profiles.set_auto_tdp("global", bool(enabled))
-            return {"auto_tdp": self._tdp_profiles.auto_tdp(self._current_appid)}
+                return {"auto_tdp": self._tdp_profiles.auto_tdp(None)}
+            return {"auto_tdp": auto_tdp, "ok": False}
+        self._note_tdp_choice(scope, appid)
         self._clear_eco()
+        self._tdp_yielded = False
         before = self._tdp_profiles.auto_tdp(self._current_appid)
         self._tdp_profiles.set_auto_tdp(scope, bool(enabled), appid=appid)
         after = self._tdp_profiles.auto_tdp(self._current_appid)
@@ -7471,8 +8475,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         elif self._current_appid is None:
             await self._apply_tdp_now("auto-ui-floor" if after else "manual-auto-restore")
         else:
-            await self._apply_tdp_now("auto-toggle")
-        return {"auto_tdp": self._tdp_profiles.auto_tdp(self._current_appid)}
+            await self._apply_tdp_now("manual-auto-restore" if before else "auto-toggle")
+        return {"auto_tdp": self._tdp_profiles.auto_tdp(None if scope == "global" else appid)}
 
     async def set_auto_tdp_config(
         self,
@@ -7490,12 +8494,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
             context_appid is not _RPC_CONTEXT_UNSET
             and not self._scope_context_is_current(scope, appid, context_appid)
         ):
-            return self._tdp_state(await self._read_tdp_observation())
+            return {**await self._read_tdp_state(), "ok": False}
         if scope == "game" and not self._game_power_write_allowed():
-            return await self._read_tdp_state()
+            return {**await self._read_tdp_state(), "ok": False}
         resolved = self._resolve_scope(scope, appid)
         if resolved is None:
-            return self._tdp_state(await self._read_tdp_observation())
+            return {**await self._read_tdp_state(), "ok": False}
         limits = self._auto_request_limits()
         previous = self._tdp_profiles.auto_config(
             None if resolved == "global" else appid
@@ -7534,6 +8538,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             if maximum_fps is not None
             else requested_target
         )
+        self._tdp_yielded = False
         self._tdp_profiles.set_auto_config(
             resolved,
             target,
@@ -8005,6 +9010,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 bound["max"] = max(bound["max"], reach)
         return out
 
+    @staticmethod
+    def _with_live_boost_minimums(bounds: dict, readings: dict) -> dict:
+        """Bounds to show: the firmware can publish a boost minimum above the profile's."""
+        out = {rail: dict(bound) for rail, bound in bounds.items()}
+        for rail in ("pl2", "pl3"):
+            live = getattr(readings.get(rail), "min_w", None)
+            if rail in out and live is not None:
+                out[rail]["min"] = min(out[rail]["max"], max(out[rail]["min"], live))
+        return out
+
     def _clamp_levels(self, eff: dict, lim, active_max: int, ll: dict) -> dict:
         def clamp(value, key):
             b = ll.get(key)
@@ -8196,13 +9211,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
             loop=loop,
         )
 
-    async def _offload_theme_call(self, fn, *, allow_stopping: bool = False):
+    async def _offload_channel_call(self, fn):
+        """Waiting for the release list or Connect must not hold the worker every other theme call shares."""
+        return await self._offload_theme_call(fn, executor="_theme_channel_executor")
+
+    async def _offload_theme_call(self, fn, *, allow_stopping: bool = False, executor: str = "_theme_executor"):
         if not allow_stopping and not getattr(self, "_theme_accepting_work", True):
             raise theme_packages.ThemePackageError(
                 "lifecycle_stopping",
                 "Theme service is stopping",
             )
-        ex = getattr(self, "_theme_executor", None)
+        ex = getattr(self, executor, None)
         if ex is None:
             return await asyncio.to_thread(fn)
         return await asyncio.get_running_loop().run_in_executor(ex, fn)
@@ -8260,67 +9279,206 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._save()
 
     def _seed_tdp_from_hardware(self) -> None:
-        """A fresh install takes the power the machine already runs as its starting
-        profile: Panel shows the dial without changing performance until it is moved."""
         try:
-            self._seed_tdp_profile()
+            if self._tdp_supported() and self._firmware_mode() == _CUSTOM_MODE:
+                self._mirror_machine_power(self._observe_tdp_sync())
         except Exception as error:  # noqa: BLE001
             decky.logger.warning("TDP seed skipped: %s", type(error).__name__)
 
-    def _seed_tdp_profile(self) -> None:
+    def _mirror_machine_power(self, observation) -> None:
         store = self._tdp_profiles
-        backend = self._tdp_backend
         if (
             not store.seed_pending
-            or not getattr(backend, "seeds_from_readback", False)
-            or not self._tdp_supported()
-            or getattr(backend, "unit", "W") != "W"
-            or not getattr(backend, "readback", True)
+            or store.owes(self._kept_source())
             or self._desktop_mode_on()
             or self._settings.get("eco_enabled")
             or self._low_battery_sidecar_active()
-            or read_on_ac()
+            or time.monotonic() < self._steam_release_until
+            or not self._machine_power_trusted()
         ):
             return
+        rails = self._machine_power_rails(observation)
+        if rails is None:
+            return
+        store.see(self._kept_source(), rails)
+        if store.mirror_machine_power(*self._within_limits(rails)):
+            decky.logger.info(
+                "TDP machine power %s",
+                json.dumps({"backend": self._tdp_backend.name, "power": rails}, sort_keys=True, separators=(",", ":")),
+            )
+
+    def _machine_power_trusted(self) -> bool:
         # The firmware caps power on low battery and may keep that cap after the
         # battery recovers; neither is the machine's own power.
-        percent = (self._battery.read() or {}).get("percent")
+        battery = self._battery.read() or {}
+        if battery.get("present") is False:
+            return True
+        percent = battery.get("percent")
         latched = self._settings.get("low_battery_hold_latched_boot")
-        if (
-            not isinstance(percent, (int, float))
-            or percent <= LOW_BATTERY_PERCENT
+        return not (
+            (isinstance(percent, (int, float)) and percent <= LOW_BATTERY_PERCENT)
             or (latched and latched == _current_boot_id())
+        )
+
+    def _borrow_machine_power(self) -> bool:
+        """Remember, before Panel's first write, the power the machine gets back afterwards.
+        False: it could not be read whole, and writing now would lose the rest."""
+        self._note_power_left_behind()
+        store, boot, source = self._tdp_profiles, _current_boot_id(), self._kept_source()
+        loan = store.loan(source) or {}
+        owed, doubted = store.owes(source), loan.get("doubted_boot")
+        if owed and not loan.get("own") and not doubted and self._panel_shown != source:
+            untouched = self._untouched_rails(source, self._look_at_power()[2])
+            if self._power_unread:
+                return False
+            if untouched:
+                store.lend(source, needed=True, own=untouched)
+        if owed and not (doubted and boot and doubted != boot):
+            _source, reading, rails = self._look_at_power() if loan.get("giving") else (source, None, None)
+            if not self._chosen_since_return_began(source, reading, rails):
+                store.lend(source, needed=True, giving=None, panel=None)
+                self._panel_left = self._panel_left or (source, None)
+                return self._kept_source() == source
+            owed = False
+        mode = self._tdp_backend.read_profile() or self._tdp_backend.read_profile()  # one read can fail
+        trusted, seen = self._machine_power_trusted(), store.seen(source)
+        rails, reading, sure = seen, None, seen is not None
+        if not self._low_battery_sidecar_active() and (trusted or not seen):
+            _source, reading, rails = self._look_at_power()
+            if self._power_unread or self._kept_source() != source:
+                return False
+            sure = trusted and rails is not None
+        others = [other for name, other in store.loans.items() if name != source and store.owes(name)]
+        if reading and any(other.get("panel") is None for other in others) and not self._untouched_rails(source, rails):
+            rails, sure = seen, True  # Panel's watts are in what it shows: an earlier look knows better
+        returned = loan if loan.get("back_at") and time.monotonic() < self._steam_release_until and (
+            list(rails or ()) in (list(loan["own"]), loan.get("in_custom")) or self._steam_lifted_power(self._steam_release_max) is not False
+        ) else None
+        if returned:
+            rails, sure = returned["own"], True  # what the chip shows now is SteamOS lifting its limit
+        if rails is None and not self._tdp_backend.machine_power_known():
+            rails = (self._limits().default_w,) * 3  # what the backend puts back over a placeholder
+        if store.seed_pending:
+            if rails:
+                store.mirror_machine_power(*self._within_limits(rails))
+        elif rails and (owed or not store.power_tracked) and (
+            (self._tdp_backend.factory_power() is not None and (owed or not self._found_without_control)) or self._panel_would_leave(rails)
         ):
-            return
-        rails = self._observe_tdp_sync().surfaces.get(backend.name, {})
+            rails = None  # Panel's own watts, written again at boot by whoever showed them
+        profile = next((other["mode"] for other in (*others, returned) if other and other.get("mode")), None)
+        store.lend(
+            source, needed=True, own=list(rails) if rails else None, mode=profile or mode,
+            doubted_boot=None if sure and rails and store.power_tracked else boot,
+            panel=None, giving=None, back_at=None, panel_mode=None, in_custom=(returned or {}).get("in_custom"),
+        )
+        self._panel_left, self._panel_shown = (source, None), None
+        return self._kept_source() == source
+
+    def _remember_machine_power(self) -> bool:
+        try:
+            return self._borrow_machine_power()
+        except OSError as error:
+            decky.logger.error("TDP machine power not saved: %s", type(error).__name__)
+            return False
+
+    def _drop_steamdeck_ppt(self) -> None:
+        if self._settings.get("steamdeck_ppt_previous") is not None:
+            self._settings["steamdeck_ppt_previous"] = None
+            self._save_or_retry()
+
+    def _machine_power_rails(self, observation) -> tuple[int, int, int] | None:
+        backend = self._tdp_backend
+        if getattr(backend, "unit", "W") != "W":
+            top = self._limits().max_w  # levels are ceilings: untouched means uncapped
+            return top, top, top
+        if not getattr(backend, "readback", True) or not backend.machine_power_known():
+            return None
+        rails = observation.surfaces.get(backend.name, {})
+        # Some kernels leave the boost limits in the older interface.
+        elsewhere = {rail: reading for surface in observation.surfaces.values() for rail, reading in surface.items()}
+        rails = {**{rail: elsewhere[rail] for rail in backend.level_limits() if rail in elsewhere}, **rails}
 
         def applied(rail):
             reading = rails.get(rail)
-            value = reading.applied_w if reading is not None else None
+            value = reading.applied_w if reading is not None else backend.told_rails.get(rail)
             return value if isinstance(value, int) and value > 0 else None
 
+        # A backend leaves out or empties a limit it fails to read. Zero is a reading: not set yet.
+        told = {rail for rail, reading in rails.items() if reading.applied_w is not None}
+        missing = {*rails, *backend.level_limits()} - told
+        self._power_unread = bool(
+            backend.tells_power and not backend.withholds_reading
+            and (missing or backend.partial_read or not (told or observation.readable))
+        )
         sustained = applied("pl1") or applied(getattr(backend, "primary_rail", "pl1"))
-        if sustained is None:
-            return
+        if sustained is None or self._power_unread:
+            return None
+        pl2 = applied("pl2") or sustained
+        return sustained, pl2, applied("pl3") or pl2
+
+    def _panel_would_leave(self, rails) -> bool:
+        """Whether these are the watts an earlier version of Panel writes for the global profile."""
+        levels = self._effective_levels(None)[0]
+        chosen = self._tdp_profiles.effective(None)["pl1"]
+        return rails[0] == chosen and all(watts in (levels[rail], chosen) for rail, watts in zip(("pl2", "pl3"), rails[1:]))
+
+    def _within_limits(self, rails) -> tuple[int, int, int]:
+        """The machine's own power as a profile of Panel's can hold it."""
         limits = self._limits()
-        pl1 = max(limits.min_w, min(sustained, self._active_max(limits, False)))
-        rail_limits = backend.level_limits() or {}
+        rail_limits = self._tdp_backend.level_limits() or {}
 
         def within_rail(rail, value):
             ceiling = (rail_limits.get(rail) or {}).get("max")
             return min(value, ceiling) if isinstance(ceiling, int) else value
 
-        pl2 = within_rail("pl2", applied("pl2") or pl1)
-        pl3 = within_rail("pl3", applied("pl3") or pl2)
-        if store.seed_global(pl1, pl2, pl3):
-            decky.logger.info(
-                "TDP profile seeded from hardware %s",
-                json.dumps({
-                    "backend": backend.name, "battery": percent,
-                    "read": {rail: applied(rail) for rail in ("pl1", "pl2", "pl3")},
-                    "seeded": store.effective(None),
-                }, sort_keys=True, separators=(",", ":")),
+        return (
+            max(limits.min_w, min(rails[0], self._active_max(limits, read_on_ac()))),
+            within_rail("pl2", rails[1]),
+            within_rail("pl3", rails[2]),
+        )
+
+    def _panel_picks_power(self, appid) -> bool:
+        return bool(
+            self._settings.get("eco_enabled")
+            or self._firmware_mode() != _CUSTOM_MODE
+            or (self._module_enabled("autoTdp") and self._auto_tdp_supported() and self._tdp_profiles.auto_tdp(appid))
+        )
+
+    def _tdp_mirrors_machine(self, appid=_RPC_CONTEXT_UNSET) -> bool:
+        appid = self._current_appid if appid is _RPC_CONTEXT_UNSET else appid
+        return self._tdp_profiles.mirrors_machine(appid) and not self._panel_picks_power(appid)
+
+    def _tdp_idle_reason(self, on_ac=None) -> str | None:
+        if self._low_battery_sidecar_active() or self._tdp_rewrite_after_hold_release:
+            return None  # a cap Panel set is still in the chip: the regular path lifts it
+        if self._tdp_yielded:
+            self._tdp_yielded = bool(self._read_tdp_rivals())
+        if self._tdp_yielded:
+            # Two managers rewriting each other plays worse than either value alone.
+            return "yielded_to_plugin"
+        if (
+            self._tdp_mirrors_machine()
+            and (
+                not self._tdp_profiles.owes(self._kept_source())
+                or self._tdp_profiles.loan(self._kept_source()).get("panel")
             )
+            and not self._low_battery_hold_decision(on_ac).active
+        ):
+            return "awaiting_first_choice"
+        return None
+
+    def _settle_machine_power(self, applied, on_ac) -> None:
+        if (
+            not applied
+            or not self._tdp_profiles.owes(self._kept_source())
+            or time.monotonic() < max(self._steam_release_until, self._power_back_retry_at)
+            or not self._tdp_mirrors_machine()
+            or self._low_battery_sidecar_active()
+            or self._low_battery_hold_decision(on_ac).active
+        ):
+            return
+        if self._begin_return() and not (self._release_tdp_hardware() is True and self._give_power_back()):
+            self._power_back_retry_at = time.monotonic() + _POWER_BACK_RETRY_S
 
     def _monitor_only_power_fans(self) -> bool:
         return getattr(getattr(self, "_device", None), "monitor_only_power_fans", False) is True
@@ -8506,6 +9664,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         auto_watts=None,
     ):
         backend = self._tdp_backend
+        self._tdp_profiles.readable()  # or the command would carry the model's default
         ac = read_on_ac() if on_ac is None else bool(on_ac)
         overclock = self._steamdeck_overclock_state()
         limits = self._limits(overclock)
@@ -8640,21 +9799,26 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._remember_primary_tdp_live_max(observation)
         return observation
 
-    def _apply_tdp_targets(self, target, on_ac, auto_tdp):
+    def _apply_tdp_targets(self, target, on_ac, auto_tdp, giving_back=None):
         if not self._game_power_write_allowed():
             return TdpResult(target.get("pl1", 0), None, False, "game-power-owner")
         if self._capped_ryzenadj_max() is not None:
             if not self._tdp_control_on() or not self._capped_tdp_owner_clear() or not self._tdp_write_authorized():
                 return TdpResult(target.get("pl1", 0), None, False, "tdp-ownership-unconfirmed")
+        if self._panel_left and not giving_back and self._panel_left[0] != self._kept_source():
+            return TdpResult(target.get("pl1", 0), None, False, "power-source-changed")
         self._tdp_backend_used = True
+        source = giving_back or self._kept_source()
+        self._tdp_backend.read_power_source, self._tdp_backend.writing_to = _power_source, source
         apply_targets = getattr(
             self._tdp_backend,
-            "apply_auto_targets" if auto_tdp else "apply_targets",
+            "give_back_targets" if giving_back else "apply_auto_targets" if auto_tdp else "apply_targets",
             None,
         )
         if auto_tdp and not callable(apply_targets):
             apply_targets = getattr(self._tdp_backend, "apply_targets", None)
         self._tdp_last_written = dict(target)
+        self._tdp_backend.note_rails_in_custom = None if giving_back else (lambda rails: self._note_rails_in_custom(source, rails))
 
         def apply():
             if callable(apply_targets):
@@ -8673,8 +9837,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
             target=target, on_ac=on_ac, auto_tdp=auto_tdp,
             observation_before=self._tdp_observation.as_dict(),
         )
-        if getattr(result, "ok", False):
-            self._tdp_rewrite_after_hold_release = False
+        if self._kept_source() != source:
+            self._note_source_crossed(source)
+        elif getattr(result, "ok", False):
+            self._tdp_rewrite_after_hold_release = self._power_half_written = False
         return result
 
     @staticmethod
@@ -8708,9 +9874,29 @@ class Plugin(AmbientRpc, HudV2Rpc):
             command.safe_bounds,
             self._observe_tdp_sync(),
         )
-        self._apply_tdp_targets(bounded.target, command.on_ac, command.auto_tdp)
+        if (
+            command.on_ac != read_on_ac()
+            or self._tdp_shutdown
+            or command.generation != self._tdp_generation
+            or command.backend is not self._tdp_backend
+            or not self._tdp_write_authorized()
+            or self._auto_ui_blocks_tdp_write(command.reason)
+        ):
+            return
+        return self._apply_tdp_targets(bounded.target, command.on_ac, command.auto_tdp)
 
     def _execute_tdp_command(self, command):
+        writes = profile_writes.count()
+        try:
+            return self._run_tdp_command(command)
+        finally:
+            if profile_writes.count() != writes and not self._tdp_shutdown:
+                try:
+                    self._restore_lost_fan_curve()
+                except Exception:
+                    decky.logger.exception("Could not write the fan curve again after a profile change")
+
+    def _run_tdp_command(self, command):
         if self._capped_ryzenadj_max() is not None and self._tdp_control_on():
             self._capped_tdp_owner_clear()
         logical_watts = command.logical_requested["pl1"]
@@ -8767,6 +9953,26 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 False,
                 "low-battery-hold-recovery-pending",
             )
+        if self._tdp_low_battery_locked():
+            observation = self._remember_tdp_observation(self._observe_tdp_sync())
+            self._tdp_targets = build_targets(
+                command.requested, command.safe_bounds, observation,
+            )
+            self._tdp_status, self._tdp_reason = "rejected", "low_battery"
+            result = TdpResult(
+                logical_watts,
+                self._tdp_backend.read_applied(),
+                False,
+                "low-battery-firmware-limit",
+            )
+            self._record_tdp_transition(
+                command.reason,
+                action="blocked",
+                result=result,
+                on_ac=command.on_ac,
+                requested=command.requested,
+            )
+            return result
         if not self._tdp_supported():
             self._tdp_status, self._tdp_reason = "unsupported", ""
             result = TdpResult(
@@ -8828,6 +10034,29 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 requested=command.requested,
             )
             return result
+        if command.reason in _USER_TDP_REASONS:
+            self._tdp_yielded = False
+        idle = self._tdp_idle_reason(command.on_ac)
+        if idle is not None:
+            self._hold_tdp_untouched(idle)
+            result = TdpResult(
+                logical_watts,
+                self._tdp_backend.read_applied(),
+                idle == "awaiting_first_choice",
+                idle,
+            )
+            self._record_tdp_transition(
+                command.reason,
+                action="hold",
+                result=result,
+                on_ac=command.on_ac,
+                requested=command.requested,
+            )
+            return result
+        if not self._remember_machine_power():
+            self._tdp_status, self._tdp_reason = "rejected", "machine_power_unreadable"
+            moved = command.on_ac != read_on_ac()
+            return TdpResult(logical_watts, None, False, "stale-power-source" if moved else "machine-power-unreadable")
         sidecar = getattr(self, "_low_battery_hold_backend", None)
         mode = self._firmware_mode()
         if mode != _CUSTOM_MODE:
@@ -8841,6 +10070,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     "low-battery-hold-restore-failed",
                 )
             self._tdp_backend_used = True
+            self._tdp_profiles.lend(self._kept_source(), panel_mode=mode)
             if not trace_tdp_operation(
                 self._tdp_backend, "set_profile",
                 lambda: self._tdp_backend.set_profile(mode), target={"profile": mode},
@@ -8863,6 +10093,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     requested=command.requested,
                 )
                 return result
+            # Letting go must not bring back an earlier Panel mode, taken by the backend for the machine's.
+            self._tdp_backend.disown()
             self._tdp_status = "unverifiable"
             self._tdp_reason = "firmware_mode"
             self._tdp_targets = None
@@ -8978,7 +10210,14 @@ class Plugin(AmbientRpc, HudV2Rpc):
             command.on_ac,
             command.auto_tdp,
         )
-        self._apply_within_rejected_live_max(command, probe_live_max, result)
+        retry = self._apply_within_rejected_live_max(command, probe_live_max, result)
+        if retry is not None:
+            # The original request was rejected even if the bounded retry succeeded.
+            result = TdpResult(
+                result.requested_w, retry.applied_w, False,
+                f"{result.detail}; bounded retry: {'ok' if retry.ok else retry.detail}",
+                result.failure_kind if retry.ok else "bounded_retry_failed",
+            )
         after = self._observe_tdp_sync()
         if command.generation != self._tdp_generation:
             return TdpResult(
@@ -8986,6 +10225,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 result.applied_w,
                 False,
                 "stale-generation",
+                failure_kind=getattr(result, "failure_kind", None),
             )
         outcome = after_apply(
             targets,
@@ -9011,11 +10251,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
         self._tdp_targets = targets
         self._remember_tdp_observation(after)
+        self._track_panel_power(after)
         self._tdp_reconcile_memory = outcome.memory
         self._tdp_status = outcome.status
         self._tdp_reason = outcome.reason
         self._tdp_conflict_persistent = outcome.conflict_persistent
         self._remember_low_battery_primary_result(common_hold, result)
+        self._settle_machine_power(result.ok, command.on_ac)
         self._record_tdp_transition(
             command.reason,
             action="apply",
@@ -9028,6 +10270,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             result.applied_w,
             result.ok,
             result.detail,
+            failure_kind=getattr(result, "failure_kind", None),
         )
 
     async def _apply_tdp_now(
@@ -9090,9 +10333,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
             on_ac,
             auto_watts=auto_watts,
         )
-        return await self._offload_call(
+        result = await self._offload_call(
             lambda: self._execute_tdp_command(command)
         )
+        if auto_guard is None:
+            await self._announce_tdp_choice()
+        return result
 
     def _schedule_tdp_apply(self, reason, on_ac=None):
         if self._tdp_shutdown:
@@ -9394,12 +10640,22 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if now < self._low_battery_watch_at:
             return
         self._low_battery_watch_at = now + _LOW_BATTERY_WATCH_S
-        battery = self._battery.read() if not command.on_ac else {}
         try:
-            percent = int(battery.get("percent"))
+            percent = int(self._battery.read().get("percent"))
         except (TypeError, ValueError):
             percent = None
-        below = percent is not None and percent <= LOW_BATTERY_PERCENT
+        charge_low = percent is not None and percent <= LOW_BATTERY_PERCENT
+        if (
+            self._battery_charge_low
+            and not charge_low
+            and getattr(self._tdp_backend, "low_battery_pins_rails", False)
+        ):
+            self._expedite_handoff_retry()
+            self._tdp_reconcile_memory = ReconcileMemory(
+                drift_times=self._tdp_reconcile_memory.drift_times,
+            )
+        self._battery_charge_low = charge_low
+        below = charge_low and not command.on_ac
         previous, self._low_battery_below = self._low_battery_below, below
         if below == bool(previous):
             return
@@ -9423,6 +10679,23 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 separators=(",", ":"),
             ),
         )
+
+    def _tdp_low_battery_locked(self) -> bool:
+        """The firmware refused both a write and its rollback because the charge is low.
+        The backend is locked until it lets go, but the machine still supports TDP."""
+        backend = self._tdp_backend
+        if not (
+            getattr(backend, "low_battery_pins_rails", False)
+            and getattr(backend, "safety_locked", False)
+        ):
+            return False
+        percent = self._battery.read().get("percent")
+        return percent is not None and int(percent) <= LOW_BATTERY_PERCENT
+
+    def _expedite_handoff_retry(self):
+        expedite = getattr(self._tdp_backend, "expedite_handoff_retry", None)
+        if callable(expedite):
+            expedite()
 
     def _tdp_authoritative_reassert_s(self, hold=None):
         cadences = []
@@ -9450,6 +10723,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return bool(consume()) if callable(consume) else False
         except Exception:  # noqa: BLE001
             return False
+
+    def _mark_fan_power_limits_reset(self) -> None:
+        consume = getattr(getattr(self, "_fan_ctrl", None), "consume_power_limits_reset", None)
+        at = consume() if callable(consume) else None
+        if at is not None:
+            self._platform_profile_watch().mark(at, "fan-auto")
 
     def _profile_reassert_eligible(self, command, hold, status):
         backend = self._tdp_backend
@@ -9513,7 +10792,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     separators=(",", ":"),
                 ),
             )
-        if method == NUDGE:
+        if method == NUDGE and not self._tdp_backend.ignores_watts:
             nudged = nudged_target(
                 targets.target,
                 rail_bounds(command.safe_bounds, observation),
@@ -9533,7 +10812,28 @@ class Plugin(AmbientRpc, HudV2Rpc):
         eligible = self._overshoot_eligible(command, hold, outcome.status)
         if eligible:
             reader = getattr(self, "_power_reader", None)
+            # A game switch replaces the container, so an in-flight sample
+            # cannot leak into the next session (even for the same appid).
+            session = self._game_power_peak
+            game = self._current_appid
+            menu = self._tdp_menu_context()
             watts = reader.read_watts() if reader is not None else None
+            # Reuse the guard's paired readback even when the QAM is closed.
+            pl1 = observation.surfaces.get(command.backend.name, {}).get("pl1")
+            source = getattr(reader, "apu_power_source", None)
+            if (
+                not menu and not self._tdp_menu_context() and command.primary_rail == "pl1"
+                and pl1 and pl1.applied_w is not None and pl1.applied_w > 0
+                and isinstance(watts, (int, float)) and math.isfinite(watts)
+                and watts > session.get("sample", {}).get("watts", 0)
+                and command.generation == self._tdp_generation
+                and callable(source)
+            ):
+                try:
+                    if source():
+                        session["sample"] = {"appid": game, "watts": watts, "pl1": pl1.applied_w}
+                except OSError:
+                    pass  # A disappearing sensor must not interrupt TDP reconciliation.
         method = monitor.observe(
             now,
             self._current_appid,
@@ -9572,12 +10872,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
 
     def _tdp_guard_tick(self, now=None):
+        if self._store.unsaved:
+            self._save_or_retry()
         if not self._game_power_write_allowed():
             self._tdp_status, self._tdp_reason = "unverifiable", "game_power_owner"
             self._tdp_reconcile_memory = ReconcileMemory()
             return
         now = time.monotonic() if now is None else float(now)
+        self._watch_steams_answer()
         self._tdp_overshoot_clock = now
+        self._mark_fan_power_limits_reset()
         profile_reassert_due = (
             getattr(self._tdp_backend, "name", None) in _PROFILE_REASSERT_BACKENDS
             and self._platform_profile_watch().observe(now)
@@ -9602,6 +10906,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._tdp_targets = None
             self._tdp_reconcile_memory = ReconcileMemory()
             return
+        if self._tdp_control_on() and self._tdp_write_authorized():
+            idle = self._tdp_idle_reason()
+            if idle is not None:
+                self._hold_tdp_untouched(idle)
+                return
+            if not self._remember_machine_power():
+                return
         if self._low_battery_sidecar_active():
             self._refresh_primary_tdp_live_max()
         hold = self._low_battery_hold_decision()
@@ -9613,6 +10924,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._tdp_status = "unverifiable"
             self._tdp_reason = "control_disabled"
             self._tdp_reconcile_memory = ReconcileMemory()
+            self._finish_power_back()
             return
         if command.ppt_probe_pending:
             self._tdp_status = "rejected"
@@ -9668,6 +10980,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 None,
             ),
             authoritative_reassert_s=self._tdp_authoritative_reassert_s(hold),
+            unmet=self._tdp_backend.targets_unmet(targets.target),
         )
         action = (
             "reassert"
@@ -9680,6 +10993,30 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return
         if self._auto_ui_blocks_tdp_write(command.reason):
             return
+        if (
+            outcome.action == "apply"
+            and outcome.status == "drift"
+            and outcome.conflict_persistent
+            and (rivals := self._read_tdp_rivals(fresh=True))
+        ):
+            self._tdp_yielded = True
+            # What the machine had is the other manager's business now: nothing of Panel's goes back over it.
+            self._tdp_backend.disown()
+            self._settle_power()
+            self._tdp_conflict_persistent = True
+            self._hold_tdp_untouched("yielded_to_plugin")
+            self._record_tdp_transition(
+                "guard", action="yield", on_ac=command.on_ac, requested=command.requested,
+            )
+            decky.logger.warning("TDP yielded to %s after repeated rewrites", ", ".join(rivals))
+            return
+        if outcome.reason == "read_unavailable" and self._tdp_rival_plugins:
+            # Without readback a fight cannot be seen, and a write every few seconds would be one.
+            due = self._tdp_rival_refresh_at
+            if due is None or (outcome.action == "apply" and now >= due):
+                self._tdp_rival_refresh_at = now + _RIVAL_REFRESH_S
+            if due is None or now < due:
+                outcome = replace(outcome, action="hold")
         if outcome.action != "apply" and self._consume_powerd_restart():
             action = "powerd-restart-reassert"
             outcome = replace(outcome, action="apply")
@@ -9773,11 +11110,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return
         self._tdp_targets = targets
         self._remember_tdp_observation(observation)
+        self._track_panel_power(observation)
         self._tdp_reconcile_memory = outcome.memory
         self._tdp_status = outcome.status
         self._tdp_reason = outcome.reason
         self._tdp_conflict_persistent = outcome.conflict_persistent
         self._remember_low_battery_primary_result(hold, result)
+        self._settle_machine_power(
+            result.ok if result is not None else outcome.status in ("in_sync", "constrained"), command.on_ac,
+        )
         self._record_tdp_transition(
             "guard",
             action=action,
@@ -9785,6 +11126,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
             on_ac=command.on_ac,
             requested=command.requested,
         )
+
+    def _hold_tdp_untouched(self, reason) -> None:
+        self._tdp_status = "unverifiable"
+        self._tdp_reason = reason
+        self._tdp_targets = None
+        self._tdp_reconcile_memory = ReconcileMemory()
+        observation = self._observe_tdp_sync()
+        self._remember_tdp_observation(observation)
+        if reason == "awaiting_first_choice":
+            self._finish_power_back()
+            self._mirror_machine_power(observation)
 
     def _hold_for_steam_download_mode(self, command, now):
         """True while Steam's download mode owns the TDP (this tick writes nothing);
@@ -9893,16 +11245,28 @@ class Plugin(AmbientRpc, HudV2Rpc):
         while True:
             try:
                 await asyncio.sleep(self._tdp_guard_delay())
+                try:
+                    await self._restore_undone_choices(time.monotonic())
+                except Exception:
+                    decky.logger.exception("CPU and GPU choices check failed")
+                await self._offload_call(self._restore_lost_fan_curve)
                 if not self._tdp_backend.supported:
                     await self._probe_tdp_backend()
                     continue
-                await self._offload_call(self._tdp_guard_tick)
-                if not self._tdp_supported():
+                await self._guard_tdp()
+                if not await self._offload_call(self._tdp_supported):
                     await self._probe_tdp_backend()
             except asyncio.CancelledError:
                 return
             except Exception:
                 decky.logger.exception("TDP guard tick failed")
+
+    async def _guard_tdp(self) -> None:
+        yielded = self._tdp_yielded
+        await self._offload_call(self._tdp_guard_tick)
+        if self._tdp_yielded and not yielded and not self._hhd_retaken:
+            # The user had already chosen Panel over a Handheld Daemon that started later. Switched on again, it stays.
+            self._hhd_retaken = await self._resume_hhd_takeover()
 
     def _start_tdp_guard_loop(self):
         lifecycle = getattr(self, "_lifecycle", None)
@@ -9943,6 +11307,19 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if self._tdp_profiles.is_following_global(self._current_appid):
             return "game_follow_global"
         return "game"
+
+    def _tdp_health(self, event):
+        scope = (self._current_appid, event["scope"], event["on_ac"])
+        if self._tdp_alert and self._tdp_alert[0] != scope:
+            self._tdp_alert = None
+        alert = ("tdp_conflict" if event["conflict_persistent"] else
+                 "tdp_rejected" if event["status"] == "rejected" else None)
+        if alert and (scope, alert) != self._tdp_alert:
+            self._health_signal(alert)
+            self._tdp_alert = (scope, alert)
+        elif self._tdp_alert and not alert and event["status"] == "in_sync":
+            self._health_signal("tdp_recovered")
+            self._tdp_alert = None
 
     def _record_tdp_transition(
         self,
@@ -9997,6 +11374,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         }
         if self._gpu_level_available():
             fingerprint["gpu_level"] = self._tdp_backend.split_gpu_level
+        self._tdp_health(fingerprint)
         if self._tdp_history:
             previous_full = self._tdp_history[-1]
             previous = {
@@ -10180,6 +11558,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._charge_limit_full_once_status = (
                 "active" if ok else "failed"
             )
+        if ok and action == "disable" and self._settings.get("charge_limit_off_pending"):
+            self._settings["charge_limit_off_pending"] = False
+            self._save()
         if ok:
             self._charge_limit_failures = 0
             if notable or self._charge_limit_last_apply != previous:
@@ -10513,6 +11894,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
         action, requested, operation = self._charge_limit_operation_for(
             backend
         )
+        if not backend.adjustable and (
+            (action == "disable" and not self._settings.get("charge_limit_off_pending"))
+            or (action == "set" and self._settings.get("charge_limit_chosen") is False
+                and not self._charge_limit_full_once_restore_pending())
+        ):
+            return  # Nobody chose it in Panel: it is the system's or the BIOS's own choice.
         self._apply_charge_limit_operation(
             action,
             requested,
@@ -10613,7 +12000,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "history": list(getattr(self, "_charge_limit_history", ())),
         }
 
-    def _publish_charge_limit_handoff(self, generation) -> None:
+    def _publish_charge_limit_handoff(self, generation, reason="module_disabled") -> None:
         self._charge_limit_candidate = None
         self._publish_charge_limit_reconciliation(
             generation,
@@ -10622,7 +12009,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             0,
             0,
             None,
-            "module_disabled",
+            reason,
         )
 
     async def _drain_charge_limit_writes(self) -> None:
@@ -10892,21 +12279,38 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 reason,
             )
 
+    def _charge_limit_unconfirmed(self) -> bool:
+        last = getattr(self, "_charge_limit_last_apply", None) or {}
+        return (
+            not self._charge_limit.supported
+            and getattr(self._charge_limit, "name", None) == "qcom-battmgr"
+            and bool(self._settings.get("charge_limit_enabled"))
+            and last.get("action") == "set" and last.get("ok") is False
+            and last.get("requested") == self._settings.get("charge_limit_percent")
+        )
+
     def _charge_limit_state(self) -> dict:
         lo, hi = self._charge_limit.range()
         supported = bool(self._charge_limit.supported)
         managed = self._module_enabled("chargeLimit") and supported
         enabled = bool(self._settings.get("charge_limit_enabled", False))
-        percent = int(self._settings.get("charge_limit_percent", 80))
+        full_charge_once_active = self._charge_limit_full_once_active()
+        if managed and not self._charge_limit.adjustable and not full_charge_once_active:
+            capping = self._charge_limit.capping()
+            enabled = enabled if capping is None else capping
+        percent = (
+            int(self._settings.get("charge_limit_percent", 80))
+            if self._charge_limit.adjustable else self._charge_limit.fixed_percent
+        )
         applied_percent = None
         if managed and enabled:
             actual = self._charge_limit.get()
             if actual is not None:
                 applied_percent = actual
-        full_charge_once_active = self._charge_limit_full_once_active()
         firmware_mode = getattr(self._charge_limit, "active", None)
         return {
             "backend": getattr(self._charge_limit, "name", "unsupported"),
+            "limit_unconfirmed": self._charge_limit_unconfirmed() and self._module_enabled("chargeLimit"),
             "firmware_mode": firmware_mode() if callable(firmware_mode) else None,
             "supported": supported,
             "adjustable": self._charge_limit.adjustable,
@@ -10923,7 +12327,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             ),
             "reconciliation": dict(self._charge_limit_reconciliation),
             "full_charge_once": {
-                "available": self._charge_limit_full_once_available(),
+                "available": enabled and self._charge_limit_full_once_available(),
                 "active": full_charge_once_active,
                 "status": (
                     getattr(
@@ -10988,6 +12392,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "frequency": {"manual": False, "min_khz": None, "max_khz": None},
         }
 
+    def _on_gpd_win5(self) -> bool:
+        return isinstance(getattr(self, "_cores", None), GpdWin5Cores)
+
+    def _make_cpu_coordinator(self):
+        factory = GpdWin5Coordinator if self._on_gpd_win5() else CpuCoordinator
+        controls = (self._cores, self._smt, self._boost, self._cpu_frequency)
+        coordinator = factory(*controls)
+        coordinator._controls_identity = tuple(id(control) for control in controls)
+        return coordinator
+
     def _ensure_cpu_coordinator(self):
         if not hasattr(self, "_cpu_frequency"):
             self._cpu_frequency = NullCpuFrequency()
@@ -11004,8 +12418,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if coordinator is None or getattr(coordinator, "_controls_identity", None) != tuple(
             id(control) for control in controls
         ):
-            coordinator = CpuCoordinator(*controls)
-            coordinator._controls_identity = tuple(id(control) for control in controls)
+            coordinator = self._make_cpu_coordinator()
             self._cpu_coordinator = coordinator
         return coordinator
 
@@ -11086,6 +12499,14 @@ class Plugin(AmbientRpc, HudV2Rpc):
             enabled = self._module_enabled("system")
         coordinator = self._ensure_cpu_coordinator()
         self._cpu_recovery_reapply_pending = False
+        scoped_args = {}
+        if isinstance(coordinator, GpdWin5Coordinator):
+            scoped_args["is_current"] = lambda: generation == self._cpu_generation and (
+                resume_current is None or resume_current()
+            )
+            if not self._ensure_gpd_sleep_guard() and enabled:
+                return CpuCoordinatorResult(False, "failed", generation,
+                                            {"attempted": False, "ok": None}, "sleep_guard_unavailable")
         result = coordinator.apply(
             intent,
             generation,
@@ -11093,8 +12514,17 @@ class Plugin(AmbientRpc, HudV2Rpc):
             eco=bool(self._settings.get("eco_enabled", False)),
             preserve_frequency_ownership=preserve_frequency_ownership,
             resume_current=resume_current,
+            **scoped_args,
         )
-        self._guard_sleep_with_cores_off()
+        boost_off = bool(
+            enabled and self._boost.supported and not self._boost.enabled()
+            and (self._settings.get("eco_enabled") or not intent.get("boost", True))
+        )
+        if not isinstance(coordinator, GpdWin5Coordinator):
+            self._guard_sleep_with_cpu_limited(boost_off)
+        guard = getattr(self, "_sleep_core_guard", None)
+        if guard is not None:
+            guard.mark_boost_off(boost_off)
         return result
 
     def _retire_sleep_core_guard(self) -> None:
@@ -11106,8 +12536,14 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if self._passive_sleep_cleanup_pending:
             decky.logger.warning("Sleep core guard cleanup pending: %s", guard.last_error)
 
-    def _guard_sleep_with_cores_off(self) -> None:
-        """Keep offline physical cores or SMT siblings safe before sleep."""
+    def _ensure_gpd_sleep_guard(self):
+        guard = getattr(self, "_sleep_core_guard", None)
+        if guard is None:
+            guard = self._sleep_core_guard = SleepCoreGuard(gpd_win5=True)
+        return guard.ready or guard.ensure()
+
+    def _guard_sleep_with_cpu_limited(self, boost_off=False) -> None:
+        """Keep offline physical cores, SMT siblings or a switched off boost safe before sleep."""
         if getattr(self, "_cpu_shutdown", False):
             return
         cores = getattr(self, "_cores", None)
@@ -11123,7 +12559,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 smt_off = not smt.enabled()
         except Exception:  # noqa: BLE001
             pass
-        if not (limited or smt_off):
+        if not (limited or smt_off or boost_off):
             return
         guard = getattr(self, "_sleep_core_guard", None)
         if guard is None:
@@ -11138,12 +12574,94 @@ class Plugin(AmbientRpc, HudV2Rpc):
         selected = self._hold_cores_after_resume(
             selected, allow_cores=trigger == "set_cores", allow_smt=trigger == "set_smt",
         )
+        if self._on_gpd_win5() and trigger in ("set_cores", "set_smt"):
+            selected = {**selected, "_manual_topology": trigger.removeprefix("set_")}
         result = await self._offload_call(
             lambda: self._run_cpu_apply(selected, generation, enabled)
         )
         if generation == self._cpu_generation:
+            self._cpu_managed = self._cpu_differs_from_stock(selected) or not result.ok
             self._record_cpu_result(result, trigger)
         return result
+
+    def _may_restore_undone(self, control: str, now: float) -> bool:
+        """Each repeat waits twice as long: never a writing contest with another tool."""
+        last, wait = self._undone_restores.get(control, (-math.inf, 0.0))
+        if now < last + wait:
+            return False
+        recent = now - last < 2 * _UNDONE_RETRY_MAX_S
+        self._undone_restores[control] = (
+            now, min(_UNDONE_RETRY_MAX_S, wait * 2) if recent else _UNDONE_RETRY_S,
+        )
+        return True
+
+    def _undone_guard_ready(self, now: float) -> bool:
+        """This loop can wake before the lifecycle notices a resume and starts its hold."""
+        seen, slept = self._undone_suspend_time, read_suspend_time()
+        self._undone_suspend_time = slept
+        if slept is not None and seen is not None and slept - seen >= MIN_SUSPEND_S:
+            self._undone_quiet_until = now + _RESUME_HOLD_S
+        return now >= self._undone_quiet_until and not self._resume_hold_active()
+
+    def _boost_must_stay_off(self) -> bool:
+        """Steam has no control for boost, so if it comes back on the user did not ask."""
+        return bool(
+            not getattr(self, "_cpu_shutdown", False)
+            and getattr(self._boost, "supported", False)
+            and not self._cpu_intent().get("boost", True)
+            and self._module_enabled("system")
+            and not self._monitor_only_power_fans()
+            and not self._cpu_mutation_lock.locked()
+        )
+
+    def _switch_boost_back_off(self, generation, current) -> None:
+        """Only boost: applying the whole CPU profile wakes and parks cores in the middle of a game."""
+        if generation == self._cpu_generation and current():
+            decky.logger.info("CPU boost switched back off ok=%s", self._boost.set(False))
+
+    def _gpu_window_to_keep(self) -> tuple[int, int] | None:
+        chosen = self._gpu_profiles.clock(self._current_appid)
+        if (
+            not chosen.get("manual")
+            or None in (chosen.get("min"), chosen.get("max"))
+            or self._gpu_shutdown
+            or not self._module_enabled("system")
+            or self._frequency_managed_by_power()
+            or not self._game_power_write_allowed()
+            or self._gpu_mutation_lock.locked()
+            or self._gpu_manual_inflight
+        ):
+            return None
+        return int(chosen["min"]), int(chosen["max"])
+
+    def _gpu_window_released(self, window) -> bool:
+        """Only a GPU back in automatic: a different fixed window is someone's choice."""
+        clock = self._gpu_clock
+        return bool(clock.supported and window != clock.get_range() and clock.is_automatic())
+
+    async def _restore_undone_choices(self, now: float) -> None:
+        """SteamOS can switch boost back on (#749) or release the GPU (#607) behind Panel."""
+        if not self._undone_guard_ready(now):
+            return
+        boost, window = self._boost_must_stay_off(), self._gpu_window_to_keep()
+        if not boost and window is None:
+            return
+        boost_on, gpu_released = await self._offload_call(lambda: (
+            boost and self._boost.enabled(),
+            window is not None and self._gpu_window_released(window),
+        ))
+        if boost_on and self._boost_must_stay_off() and self._may_restore_undone("boost", now):
+            if (self._cpu_intent().get("frequency") or {}).get("manual"):
+                self._apply_cpu("boost_restored")  # switching boost makes the kernel forget the chosen window
+            else:
+                generation, current = self._cpu_generation, self._resume_work_current()
+                await self._offload_call(lambda: self._switch_boost_back_off(generation, current))
+        if (
+            gpu_released
+            and self._gpu_window_to_keep() == window
+            and self._may_restore_undone("gpu", now)
+        ):
+            self._apply_gpu_clock()
 
     async def _release_cpu_controls(self, trigger) -> bool:
         self._init()
@@ -11175,6 +12693,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._init()
         if self._monitor_only_power_fans():
             return True
+        if self._cpu_left_to_others():
+            return True
         result = None
         for attempt in range(1, 4):
             generation = self._next_cpu_generation()
@@ -11188,6 +12708,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 and not self._cpu_frequency.supported
             )
             if result.ok and not recovery_pending:
+                self._cpu_managed = False
                 return True
         decky.logger.error(
             "CPU handoff failed after retries trigger=%s error=%s",
@@ -11196,13 +12717,51 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
         return False
 
-    def _apply_cpu(self) -> None:
+    def _cpu_differs_from_stock(self, intent) -> bool:
+        if self._settings.get("cpu_frequency_handoff") is not None:
+            return True
+        return self._module_enabled("system") and (
+            bool(self._settings.get("eco_enabled"))
+            or not intent.get("smt", True)
+            or not intent.get("boost", True)
+            or intent.get("cores") is not None
+            or bool((intent.get("frequency") or {}).get("manual"))
+        )
+
+    @property
+    def _cpu_managed(self) -> bool:
+        """Kept on disk: a Panel that was killed still has its own limits to lift."""
+        return self._settings.get("cpu_managed") is True
+
+    @_cpu_managed.setter
+    def _cpu_managed(self, managed) -> None:
+        if self._cpu_managed != bool(managed):
+            self._settings["cpu_managed"] = bool(managed)
+            try:
+                self._save()
+            except OSError as error:  # a full disk must not stop a release halfway
+                decky.logger.warning("CPU ownership not saved: %s", type(error).__name__)
+
+    def _cpu_left_to_others(self) -> bool:
+        """With TDP control off or yielded and the CPU settings as shipped there is nothing of the
+        user's to restore, and writing full SMT/boost would undo another tool's choice."""
+        return not (
+            (self._tdp_control_on() and not self._tdp_yielded)
+            or self._cpu_managed
+            or self._cpu_differs_from_stock(self._cpu_intent())
+        )
+
+    def _apply_cpu(self, trigger="reapply") -> None:
         if self._monitor_only_power_fans() or getattr(self, "_cpu_shutdown", False):
+            return
+        if self._cpu_left_to_others():
             return
         generation = self._next_cpu_generation()
         current = self._resume_work_current()
         intent = self._hold_cores_after_resume(self._cpu_intent())
         holder = {}
+        differs = self._cpu_differs_from_stock(intent)
+        self._cpu_managed = differs or self._cpu_managed
 
         def apply():
             if current():
@@ -11211,7 +12770,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
         def record():
             result = holder.get("result")
             if result is not None and current():
-                self._record_cpu_result(result, "reapply")
+                if generation == self._cpu_generation:
+                    self._cpu_managed = differs or not result.ok
+                self._record_cpu_result(result, trigger)
 
         self._offload(apply, done=record)
 
@@ -11230,7 +12791,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "enabled": bool(self._settings.get("eco_enabled", False)),
             "tdp_min_w": self._limits().min_w,
             "tdp_unit": getattr(self._tdp_backend, "unit", "W"),
-            "affects_tdp": (
+            "affects_tdp": self._tdp_backend.supported and (
                 self._tdp_control_on() if self._capped_ryzenadj_max() is not None
                 else not self._monitor_only_power_fans()
             ),
@@ -11239,7 +12800,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "wake_brightness": int(self._settings.get("eco_brightness", 40)),
             "screen_off": self._screen_sleep.supported,
             "screen_asleep": self._screen_sleep.asleep,
+            "input_idle_s": self._eco_input_idle(),
         }
+
+    def _eco_input_idle(self) -> int | None:
+        """Seconds without raw input, or None while this watch cannot vouch for the gamepad."""
+        task = self._eco_watch_task
+        if task is None or task.done():
+            return None
+        idle = int(time.monotonic() - self._eco_input_at)
+        return idle if idle < _ECO_SILENCE_CHECK_S or self._eco_hears_gamepad else None
 
     async def get_eco_state(self) -> dict:
         self._init()
@@ -11279,6 +12849,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     def _start_eco_watch(self) -> None:
         if self._eco_watch_task is None or self._eco_watch_task.done():
+            self._eco_input_at = time.monotonic()
             self._eco_watch_task = asyncio.create_task(self._eco_watch())
 
     async def _eco_watch(self) -> None:
@@ -11287,6 +12858,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         when download mode ends or Steam's UI stops renewing the lease, retrying failed wakes."""
         watch, screen = self._input_wake, self._screen_sleep
         opened_at = reported_at = float("-inf")
+        check_gamepads = False
+        reported: dict[str, int] = {}
         try:
             while True:
                 eco = bool(self._settings.get("eco_enabled"))
@@ -11300,19 +12873,38 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     # Controllers come and go (Bluetooth, docks, Steam recreating nodes).
                     await asyncio.to_thread(watch.open)
                     opened_at = time.monotonic()
+                    check_gamepads = True
                 source = await asyncio.to_thread(watch.wait, _ECO_INPUT_POLL_S)
+                if check_gamepads:
+                    # Once the controllers just found had a chance to send something.
+                    check_gamepads = False
+                    self._eco_hears_gamepad = (
+                        source is None
+                        and time.monotonic() - self._eco_input_at >= _ECO_SILENCE_CHECK_S
+                        and await asyncio.to_thread(watch.hears_gamepad)
+                    )
                 if source is None:
                     continue
+                self._eco_input_at = time.monotonic()
                 woke = screen.asleep
                 if woke:
                     await self._apply_screen(False, "input", source)
                 if woke or time.monotonic() - reported_at >= _ECO_INPUT_REPORT_S:
                     reported_at = time.monotonic()
+                    reported[source] = reported.get(source, 0) + 1
                     try:
                         await _emit_to_frontend(_ECO_INPUT_EVENT)
                     except Exception:  # noqa: BLE001 - the frontend still has Steam's signal
                         pass
         finally:
+            diary = journal.active
+            if reported and diary is not None:
+                try:
+                    # As values, not keys: report redaction only cleans values.
+                    diary.write("INFO", "eco", "input_sources",
+                                reported=[{"source": name, "count": count} for name, count in reported.items()])
+                except Exception:  # noqa: BLE001
+                    pass
             await asyncio.to_thread(watch.close)
 
     async def _eco_performance_readback(self) -> dict:
@@ -11331,6 +12923,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         # to black on exit (unrecoverable from the card). Keep the previous value then.
         if enabled and int(current_brightness) > 0:
             self._settings["eco_brightness"] = int(current_brightness)
+        self._note_tdp_choice()
         diary = journal.active
         generation = getattr(self, "_eco_request_generation", 0) + 1
         self._eco_request_generation = generation
@@ -11340,6 +12933,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return self._eco_state()
         self._settings["eco_enabled"] = bool(enabled)
         self._save()
+        self._tdp_yielded = False
         self._reapply_all()
         if enabled:
             self._start_eco_watch()
@@ -11785,7 +13379,50 @@ class Plugin(AmbientRpc, HudV2Rpc):
             else {}
         )
         reading = primary.get(getattr(backend, "primary_rail", "pl1"))
-        return reading.applied_w if reading is not None else None
+        return self._confirmed_watts(reading)
+
+    def _confirmed_watts(self, reading):
+        """Unknown as well where the firmware ignores the watts: there they read back as written."""
+        if reading is None or getattr(self._tdp_observation_backend(), "ignores_watts", False):
+            return None
+        return reading.applied_w
+
+    def _hud_v2_framegen(self, app: int) -> dict | None:
+        """The frame generator Panel runs in the focused game, for the HUD's multiplier and base FPS pieces.
+
+        Mako reports what its running process applies; lsfg-vk only has the saved profile. Never creates the upscaler
+        service: without it there is no Panel frame generation to describe. Cached for 2 s per game."""
+        cached = getattr(self, "_hud_v2_framegen_cache", None)
+        now = time.monotonic()
+        if cached and cached[0] == app and now - cached[1] < 2:
+            return cached[2]
+        result = None
+        service = getattr(self, "_upscaler_service", None)
+        if service is not None and app:
+            try:
+                # Resolving a game's Mako owner reads shortcuts.vdf: only for a game that has a Mako profile at all.
+                runtime = service.mako_runtime(str(app)) if service.mako_has_profile(str(app)) else {}
+                applied = runtime.get("applied") or {}
+                if runtime.get("observed") and runtime.get("active") and applied.get("frame_generation_enabled"):
+                    model = applied.get("frame_generation_model")
+                    lsfg = applied.get("lsfg_model")
+                    name = "MAKO FG" if model == "mako-fg" else "LSFG 4.0" if lsfg == "lsfg-4.0" else "LSFG 3.1"
+                    multiplier = applied.get("multiplier")
+                    # Adaptive Mako changes the multiplier on the fly and does not publish it: name the model only.
+                    fixed = not applied.get("adaptive") and type(multiplier) in (int, float)
+                    result = {"model": name, "multiplier": int(multiplier) if fixed else None}
+                else:
+                    lsfg = service.lsfg.status()
+                    profile = (lsfg.get("profiles") or {}).get(str(app))
+                    # Only Panel's own lsfg-vk with its DLL there (Steam on the lsfg-vk branch) generates for the profile.
+                    if lsfg.get("installed") and lsfg.get("dll") and isinstance(profile, dict) and type(profile.get("multiplier")) is int:
+                        # LSFG 4.0 needs lsfg-vk 2.1 and a DLL that carries it; otherwise lsfg-vk falls back to 3.1.
+                        lsfg4 = profile.get("model") == "lsfg-4.0" and lsfg.get("lsfg4") and lsfg_supports_model(lsfg.get("version"))
+                        result = {"model": "LSFG 4.0" if lsfg4 else "LSFG 3.1", "multiplier": profile["multiplier"]}
+            except Exception:  # noqa: BLE001 — the HUD draws a dash rather than failing its whole snapshot
+                result = None
+        self._hud_v2_framegen_cache = (app, now, result)
+        return result
 
     def _hud_v2_tdp_capable(self) -> bool:
         return bool(self._tdp_supported())
@@ -11821,6 +13458,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             attempt(lambda: out.__setitem__("gpu_load", self._power_reader.read_gpu_busy()))
         if "power" in wanted:
             attempt(lambda: out.__setitem__("power", self._hud_package_power().get("watts")))
+        if "battery_temp" in wanted:
+            attempt(lambda: out.__setitem__("battery_temp", self._battery.read_temperature_c()))
         if wanted & {"battery", "battery_time", "battery_power", "battery_compact"}:
             def battery():
                 state = self._battery.read()
@@ -11847,8 +13486,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if "vram" in wanted:
             def vram():
                 for path in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
-                    with open(path) as handle:
-                        out["vram"] = int(handle.read().strip()) / (1024 ** 3)
+                    out["vram"] = hud_v2_sensors.vram_used_gib(os.path.dirname(path))
                     return
             attempt(vram)
         if "tdp" in wanted and self._tdp_supported():
@@ -12528,7 +14166,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             topology = self._cores.topology()
         else:
             topology = {
-                "cores": info["cores"],
+                "cores": self._cores.max_cores if self._on_gpd_win5() else info["cores"],
                 "active_cores": self._cores.active() if self._cores.supported else None,
             }
         frequency_profile = self._cpu_profiles.effective(self._current_appid)["frequency"]
@@ -12685,14 +14323,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
             probe=probe, emit=emit, submit=submit, submit_later=submit_later,
             on_start=service_call("session_started", None),
             on_launch=service_call("session_launch_config", None),
-            log_cursor=service_call("session_lsfg_cursor", None),
+            resolve=service_call("session_live_appid", None), log_cursor=service_call("session_lsfg_cursor", None),
             log_window=service_call("session_lsfg_window", {"status": "service_unavailable"}))
         self._game_sessions = tracker
         return tracker
 
     def _track_game_session(self, previous, current, launch=False) -> None:
         try:
-            self._game_session_tracker().transition(previous, current, launch)
+            inbox = self._health_inbox
+            self._game_session_tracker().transition(previous, current, launch, signal=inbox.post if inbox else None)
         except Exception as error:  # noqa: BLE001 — diagnostics never break a game context change
             decky.logger.warning("Game session tracking failed: %s", type(error).__name__)
 
@@ -12713,8 +14352,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 ownership.set_context(current)
             self._advance_tdp_generation()
         previous = getattr(self, "_current_appid", None)
+        self._game_power_peak = {}
         self._current_appid = current
         self._current_appid_at = time.monotonic()
+        if (previous is None) != (current is None):
+            self._health_signal("entered" if current is not None else "left", "game_context")
         self._track_game_session(previous, current, launch)
         if getattr(self, "_auto_controller", None) is not None:
             self._reset_auto_session("context_changed")
@@ -12752,6 +14394,23 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
         self._record_cpu_result(failure, trigger)
 
+    async def _set_gpd_topology(self, field, value, scope, appid):
+        intent = self._cpu_profile_candidate(scope, appid)
+        previous_data = copy.deepcopy(self._cpu_profiles._data)
+
+        def persist():
+            setter = self._cpu_profiles.set_cores if field == "cores" else self._cpu_profiles.set_smt
+            try:
+                setter(scope, value, appid=appid)
+            except Exception:
+                self._cpu_profiles._data = previous_data
+                raise
+
+        self._exit_eco_for_cpu()
+        await self._apply_cpu_awaited(
+            {**intent, field: value, "_persist_topology": persist}, trigger=f"set_{field}"
+        )
+
     async def set_active_cores(
         self, count: int, scope: str = "global", appid=None,
         context_appid=_RPC_CONTEXT_UNSET,
@@ -12761,6 +14420,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return self._cpu_state()
         async with self._cpu_mutation_lock:
             if not self._cpu_scope_is_current(scope, appid, context_appid):
+                return self._cpu_state()
+            if self._on_gpd_win5():
+                await self._set_gpd_topology("cores", int(count), scope, appid)
                 return self._cpu_state()
             self._cpu_profiles.set_cores(scope, int(count), appid=appid)
             intent = self._cpu_profile_candidate(scope, appid)
@@ -12884,7 +14546,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     def _run_gpu_clock(
         self, requested, *, auto=False, generation=None,
-        preserve_ownership=False,
+        preserve_ownership=False, letting_go=False,
     ) -> dict:
         generation = (
             self._next_gpu_generation()
@@ -12896,7 +14558,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         marker_acquired = False
         previous_applied = None
         try:
-            if not self._game_power_write_allowed():
+            steam_owned = letting_go and self._steam_owns_game_power()
+            if not steam_owned and not self._game_power_write_allowed():
                 ok = False
                 error_code = "game_power_owner"
             elif generation != self._gpu_generation:
@@ -12906,9 +14569,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 ok = False
                 error_code = "unsupported"
             elif auto:
-                ok = bool(self._gpu_clock.set_auto())
+                # A window Steam set for its game is not Panel's to lift.
+                ok = (steam_owned and not self._gpu_window_is_panels()) or bool(self._gpu_clock.set_auto())
                 if not ok:
                     error_code = "write_rejected"
+                    if not self._settings.get("gpu_handoff_pending") and not self._gpu_clock.is_automatic():
+                        self._settings["gpu_handoff_pending"] = True
+                        self._save()
                 elif not preserve_ownership:
                     self._settings["gpu_handoff_pending"] = False
                     try:
@@ -12935,6 +14602,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     wrote = bool(self._gpu_clock.set(lo, hi))
                     applied = self._gpu_clock.get()
                     ok = wrote and applied == (lo, hi)
+                    if ok:
+                        self._gpu_window_written = lo, hi
                     if not wrote:
                         error_code = "write_rejected"
                     elif applied != (lo, hi):
@@ -13026,19 +14695,21 @@ class Plugin(AmbientRpc, HudV2Rpc):
             if not g.get("manual"):
                 if (
                     (not self._gpu_release_required() and self._gpu_manual_inflight == 0)
-                    or self._gpu_releasing
+                    or self._gpu_releasing == self._gpu_generation
                 ):
                     return
                 requested = {"mode": "auto", "min_mhz": None, "max_mhz": None}
                 self._gpu_requested = requested
-                self._gpu_releasing = True
                 holder = {}
+                # Numbered now, so the window of the next game wins over this release.
+                generation = self._gpu_releasing = self._next_gpu_generation()
 
                 def release():
-                    holder["result"] = self._run_gpu_clock(requested, auto=True)
+                    holder["result"] = self._run_gpu_clock(requested, auto=True, generation=generation)
 
                 def record_release():
-                    self._gpu_releasing = False
+                    if self._gpu_releasing == generation:
+                        self._gpu_releasing = None
                     result = holder.get("result")
                     if result is not None:
                         self._record_gpu_clock_transition(result, "context_auto")
@@ -13054,9 +14725,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 self._gpu_requested = requested
                 holder = {}
                 self._gpu_manual_inflight += 1
+                # Numbered now, so a choice made while this waits its turn wins.
+                generation = self._next_gpu_generation()
+                current = self._resume_work_current()
 
                 def apply():
-                    holder["result"] = self._run_gpu_clock(requested)
+                    if current():
+                        holder["result"] = self._run_gpu_clock(requested, generation=generation)
 
                 def record():
                     self._gpu_manual_inflight = max(
@@ -13111,6 +14786,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
     def _on_resume_detected(self, suspend_seconds) -> None:
         self._resume_token = int(getattr(self, "_resume_token", 0)) + 1
         self._resume_at = time.monotonic()
+        self._support_resume_pending = True
         beat = getattr(self, "_pulse", None)
         if beat is not None:
             try:
@@ -13219,6 +14895,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
         async with lock:
             return await self._release_gpu_clock_unlocked(trigger)
 
+    def _gpu_window_is_panels(self) -> bool:
+        clock = self._gpu_profiles.clock(None)  # after a restart only the saved one is known
+        ours = self._gpu_window_written or (clock["manual"] and (clock["min"], clock["max"]))
+        return self._gpu_clock.get() == ours
+
     def _gpu_release_required(self) -> bool:
         return not self._monitor_only_power_fans() and bool(
             getattr(self, "_gpu_owned", False)
@@ -13236,7 +14917,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         result = None
         for attempt in range(1, 4):
             result = await self._offload_call(
-                lambda: self._run_gpu_clock(requested, auto=True)
+                lambda: self._run_gpu_clock(requested, auto=True, letting_go=True)
             )
             self._record_gpu_clock_transition(result, f"{trigger}-{attempt}")
             if result["ok"]:
@@ -13263,6 +14944,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 requested,
                 auto=True,
                 preserve_ownership=preserve_ownership,
+                letting_go=True,
             )
             self._record_gpu_clock_transition(result, f"{trigger}-{attempt}")
             if result["ok"]:
@@ -13854,6 +15536,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
         async with self._cpu_mutation_lock:
             if not self._cpu_scope_is_current(scope, appid, context_appid):
                 return self._cpu_state()
+            if self._on_gpd_win5():
+                await self._set_gpd_topology("smt", bool(enabled), scope, appid)
+                return self._cpu_state()
             self._cpu_profiles.set_smt(scope, bool(enabled), appid=appid)
             intent = self._cpu_profile_candidate(scope, appid)
             self._exit_eco_for_cpu()
@@ -13876,23 +15561,28 @@ class Plugin(AmbientRpc, HudV2Rpc):
             await self._apply_cpu_awaited(intent, trigger="set_boost")
         return self._cpu_state()
 
-    async def set_charge_limit(self, enabled: bool, percent: int) -> dict:
+    async def set_charge_limit(self, enabled: bool, percent: int | None) -> dict:
         """Enable/disable the charge cap and set its threshold. Persists, applies via
-        readback, and returns the resulting charge_limit block."""
+        readback, and returns the resulting charge_limit block. `percent` is None for a
+        firmware limit that does not say where it stops."""
         self._init()
+        forget = not enabled and self._charge_limit_unconfirmed()
         self._clear_charge_limit_full_once()
         generation = self._cancel_charge_limit_reconcile(
             "new_intent",
-            preserve_candidate=not getattr(self, "_shutting_down", False),
+            preserve_candidate=not forget and not getattr(self, "_shutting_down", False),
         )
         lo, hi = self._charge_limit.range()
+        if percent is None or not self._charge_limit.adjustable:
+            percent = self._settings.get("charge_limit_percent", 80)
         percent = max(lo, min(hi, int(percent)))
         self._settings["charge_limit_enabled"] = bool(enabled)
         self._settings["charge_limit_percent"] = percent
-        self._settings["charge_limit_chosen"] = True
+        self._settings["charge_limit_chosen"] = not forget
+        self._settings["charge_limit_off_pending"] = not enabled and not forget
         self._save()
-        if not self._module_enabled("chargeLimit"):
-            self._publish_charge_limit_handoff(generation)
+        if forget or not self._module_enabled("chargeLimit"):
+            self._publish_charge_limit_handoff(generation, "limit_forgotten" if forget else "module_disabled")
             return self._charge_limit_state()
         apply_task = asyncio.create_task(
             self._apply_charge_limit_intent(generation)
@@ -14084,6 +15774,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
             or self._scope_context_is_current(scope, appid, context_appid)
         )
 
+    async def _save_look(self, change) -> None:
+        """Save in turn with every other writer of the store. The calibration waiting for an answer goes only once the
+        disk took its replacement: until then it can still be undone."""
+        preview = self._color_preview
+        await self._offload_call(change)
+        if self._color_preview is preview:
+            self._drop_color_preview()
+        self._reapply_color()
+
     async def apply_color_preset(
         self, key: str, scope: str = "global", appid=None,
         context_appid=_RPC_CONTEXT_UNSET,
@@ -14092,29 +15791,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._init()
         if not self._color_context_is_current(scope, appid, context_appid):
             return await self._offload_call(self._color_state)
-        self._drop_color_preview()
-        preset = color_presets.resolve_preset(self._device, key)
-        if key == "native":
-            self._color.apply_preset(scope, dict(COLOR_NATIVE), appid=appid)
-        elif preset is not None:
-            self._color.apply_preset(scope, preset, appid=appid)
-        self._reapply_color()
+        preset = dict(COLOR_NATIVE) if key == "native" else color_presets.resolve_preset(self._device, key)
+        if preset is not None:
+            await self._save_look(lambda: self._color.apply_preset(scope, preset, appid=appid))
         return await self._offload_call(self._color_state)
-
-    async def preview_color_preset(
-        self, key: str, scope: str, appid=None,
-        context_appid=_RPC_CONTEXT_UNSET,
-    ) -> dict:
-        self._init()
-        if not self._color_context_is_current(scope, appid, context_appid):
-            return await self._offload_call(self._color_state)
-        preset = color_presets.resolve_preset(self._device, key)
-        if key != "native" and preset is None:
-            return await self._offload_call(self._color_state)
-        profile = dict(COLOR_NATIVE) if key == "native" else preset
-        return await self.preview_calibration(
-            self._color._clean_global(profile), scope, appid, context_appid
-        )
 
     async def set_saturation(
         self, value: int, scope: str, appid=None,
@@ -14123,7 +15803,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._init()
         if not self._color_context_is_current(scope, appid, context_appid):
             return await self._offload_call(self._color_state)
-        self._color.set_saturation(scope, int(value), appid=appid)
+        await self._offload_call(lambda: self._color.set_saturation(scope, int(value), appid=appid))
         self._reapply_color()
         return await self._offload_call(self._color_state)
 
@@ -14138,9 +15818,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if appid is not None:
             appid = str(appid)
             self._set_current_appid(appid)
-            if not follow and not self._color.has_game(appid):
-                self._color.create_game_from_global(appid)
-            self._color.set_follow_global(appid, bool(follow))
+
+            def select_profile():
+                if not follow and not self._color.has_game(appid):
+                    self._color.create_game_from_global(appid)
+                else:
+                    self._color.set_follow_global(appid, bool(follow))
+
+            # Serialize profile ownership with the HDR confirmation that can activate it.
+            await self._offload_call(select_profile)
+            self._reapply_hdr()
             self._reapply_color()
         return await self._offload_call(self._color_state)
 
@@ -14192,12 +15879,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
             and self._color_preview_target != (scope, target_appid)
         ):
             return await self._offload_call(self._color_state)
-        self._drop_color_preview()
         if context_appid is _RPC_CONTEXT_UNSET:
-            self._color.set_calibration(scope, appid, **sanitize_calibration(calibration))
+            await self._save_look(
+                lambda: self._color.set_calibration(scope, appid, **sanitize_calibration(calibration)))
         else:
-            self._color.set_color(scope, calibration, appid=appid)
-        self._reapply_color()
+            await self._save_look(lambda: self._color.set_color(scope, calibration, appid=appid))
         return await self._offload_call(self._color_state)
 
     def _arm_color_revert(self) -> None:
@@ -14254,25 +15940,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._init()
         if not self._color_context_is_current(scope, appid, context_appid):
             return await self._offload_call(self._color_state)
-        self._drop_color_preview()
         look = oled_look_for(self._device)
         if look is not None:
-            self._color.apply_preset(scope, look, appid=appid)
-            self._reapply_color()
+            await self._save_look(lambda: self._color.apply_preset(scope, look, appid=appid))
         return await self._offload_call(self._color_state)
-
-    async def preview_oled_look(
-        self, scope: str, appid=None, context_appid=_RPC_CONTEXT_UNSET
-    ) -> dict:
-        self._init()
-        if not self._color_context_is_current(scope, appid, context_appid):
-            return await self._offload_call(self._color_state)
-        look = oled_look_for(self._device)
-        if look is None:
-            return await self._offload_call(self._color_state)
-        return await self.preview_calibration(
-            self._color._clean_global(look), scope, appid, context_appid
-        )
 
     async def reset_color(
         self, scope="global", appid=None, context_appid=_RPC_CONTEXT_UNSET
@@ -14289,9 +15960,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return await self.preview_calibration(
                 dict(COLOR_NATIVE), scope, appid, context_appid
             )
-        self._drop_color_preview()
-        self._color.reset()
-        self._reapply_color()
+        await self._save_look(self._color.reset)
         return await self._offload_call(self._color_state)
 
     # ---- Night mode (scheduled warm shift) ----------------------------------
@@ -14361,36 +16030,92 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "follows_global": self._color.is_following_global(self._current_appid),
         }
 
-    def _reapply_hdr(self) -> None:
-        # Gate on the effective per-game HDR (skips a no-op executor hop on the common
-        # path); the supported probe (may spawn gamescopectl) runs off-loop below.
-        if self._color.hdr(self._current_appid):
-            self._offload(self._reapply_hdr_sync)
+    def _schedule_hdr_retry(self, appid, enabled, retries=2):
+        if not retries or appid != self._current_appid:
+            return
 
-    def _reapply_hdr_sync(self) -> None:
-        """Re-assert HDR ON (never force a supported panel OUT of an HDR mode set
-        elsewhere, e.g. Steam's own toggle)."""
+        def retry():
+            if appid == self._current_appid and self._color.hdr(appid) == enabled:
+                self._reapply_hdr(retries - 1)
+                self._reapply_color()
+
+        asyncio.get_running_loop().call_later(2, retry)
+
+    def _reapply_hdr(self, retries=2) -> None:
+        if not self._device.hdr:
+            return
+        current = self._current_appid
+        pending = None
+
+        def apply():
+            nonlocal pending
+            pending = self._reapply_hdr_sync()
+
+        def done():
+            if pending is not None:
+                self._schedule_hdr_retry(current, pending, retries)
+
+        self._offload(apply, done)
+
+    def _reapply_hdr_sync(self, explicit_appid=_RPC_CONTEXT_UNSET) -> bool | None:
+        """Return the requested output mode only if a temporary transition needs retrying."""
         try:
-            if self._hdr_supported() and self._color.hdr(self._current_appid):
-                ok = self._hdr_backend.set_enabled(True)
-                self._log_display_transition("hdr", ok=ok is not False, enabled=True)
+            with self._hdr_lock:
+                current = self._current_appid
+                enabled = self._color.hdr(current)
+                temporary = current is not None and not self._color.hdr(None)
+                ok = None
+                if self._hdr_supported():
+                    ok = self._hdr_backend.reconcile(
+                        enabled, explicit=explicit_appid == current, temporary=temporary,
+                    )
+                    if ok is not None:
+                        self._log_display_transition("hdr", ok=ok, enabled=enabled)
+                if enabled and temporary and not ok:
+                    return True
+                if not enabled and self._hdr_backend.restore_pending:
+                    return False
         except Exception as error:  # noqa: BLE001
             self._log_display_transition("hdr", ok=False, error=type(error).__name__)
+        return None
 
     async def get_hdr_state(self) -> dict:
         self._init()
         return await self._offload_call(self._hdr_state)
 
     async def set_hdr(self, patch: dict, scope: str = "global", appid=None) -> dict:
-        """Turn HDR on/off for a scope and apply at once (an explicit toggle applies both
-        states, unlike the resume re-assert which only re-asserts ON)."""
+        """Apply an explicit HDR choice, even when Panel did not enable HDR."""
         self._init()
         p = patch if isinstance(patch, dict) else {}
-        if "enabled" in p:
-            self._color.set_hdr(scope, bool(p["enabled"]), appid=appid)
-        enabled = self._color.hdr(self._current_appid)
-        # Off-loop: set_enabled spawns gamescopectl (a no-op when gamescope is absent).
-        self._offload(lambda: self._hdr_backend.set_enabled(enabled))
+        current = self._current_appid
+        if "enabled" not in p:
+            return await self._offload_call(self._hdr_state)
+        enabled = bool(p["enabled"])
+
+        def persist_and_apply():
+            if scope == "game" and current is not None and str(appid) == current and enabled:
+                with self._hdr_lock:
+                    if self._current_appid != current or not self._hdr_supported():
+                        return
+                    ok = self._hdr_backend.reconcile(
+                        True, explicit=True, temporary=not self._color.hdr(None),
+                    )
+                    self._log_display_transition("hdr", ok=ok, enabled=True)
+                    if ok:
+                        self._color.set_hdr(scope, True, appid=appid)
+                    elif not self._color.hdr(current):
+                        # The toggle stays off. Cancel a write whose scanout was lost.
+                        self._hdr_backend.reconcile(False)
+                        if self._hdr_backend.restore_pending:
+                            return False
+                return
+            self._color.set_hdr(scope, enabled, appid=appid)
+            if scope != "game" or str(appid) == self._current_appid:
+                return self._reapply_hdr_sync(current)
+
+        pending = await self._offload_call(persist_and_apply)
+        if pending is not None:
+            self._schedule_hdr_retry(current, pending)
         # Then re-assert the color look — gamescope can drop the loaded LUT on a mode switch.
         self._reapply_color()
         return await self._offload_call(self._hdr_state)
@@ -14496,9 +16221,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
         primary = observation.surfaces.get(observation_backend.name, {})
         primary_rail = getattr(observation_backend, "primary_rail", "pl1")
         primary_reading = primary.get(primary_rail)
-        applied_w = primary_reading.applied_w if primary_reading is not None else None
+        applied_w = self._confirmed_watts(primary_reading)
+        limit_w = primary_reading.applied_w if primary_reading is not None else None
         steam_owned = self._game_power_owned_by_steam()
-        steam_readback_available = steam_owned and applied_w is not None
+        steam_readback_available = steam_owned and limit_w is not None
         if steam_owned:
             slow, fast = primary.get("pl2"), primary.get("pl3")
             live_slow = slow.applied_w if slow is not None else None
@@ -14542,7 +16268,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             )
         )
         return {
-            "supported": self._tdp_supported(),
+            "supported": self._tdp_supported() or self._tdp_low_battery_locked(),
             "auto_supported": self._auto_tdp_supported(),
             "backend": self._tdp_backend.name,
             "recovery_pending": (
@@ -14584,7 +16310,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "follows_global": (
                 False if steam_owned else self._tdp_profiles.is_following_global(self._current_appid)
             ),
-            "watts": applied_w if steam_readback_available else self._clamp_tdp_request(eff["watts"], active),
+            "watts": limit_w if steam_readback_available else self._clamp_tdp_request(eff["watts"], active),
             "display_source": "steam_live" if steam_readback_available else "saved",
             "steam_readback_available": steam_readback_available,
             "global_watts": self._clamp_tdp_request(
@@ -14599,10 +16325,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "ppt": ppt,
             "supports_auto_tdp": self._auto_tdp_supported(),
             "supports_advanced": ("pl2" in ll or "pl3" in ll),
-            "level_limits": self._cap_level_limits(
-                self._tdp_backend.level_limits(),
-                self._active_max(safe_limits, ac),
-                self._manual_boost(eff, self._current_appid),
+            "level_limits": self._with_live_boost_minimums(
+                self._cap_level_limits(
+                    self._tdp_backend.level_limits(),
+                    self._active_max(safe_limits, ac),
+                    self._manual_boost(eff, self._current_appid),
+                ),
+                primary,
             ),
             "levels": levels,
             "requested_levels": requested_levels,
@@ -14675,10 +16404,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
         observation_backend = self._tdp_observation_backend()
         primary = observation.surfaces.get(observation_backend.name, {})
         for rail, reading in primary.items():
-            applied[rail] = reading.applied_w
+            applied[rail] = self._confirmed_watts(reading)
+        low_battery_locked = self._tdp_low_battery_locked()
         return {
-            "status": self._tdp_status,
-            "reason": self._tdp_reason,
+            "status": "rejected" if low_battery_locked else self._tdp_status,
+            "reason": "low_battery" if low_battery_locked else self._tdp_reason,
             "requested": requested,
             "target": target,
             "applied": applied,
@@ -14690,6 +16420,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "external_owner": self._tdp_external_owner,
             "overshoot": self._overshoot_view(),
             "menu_floor": bool(self._tdp_menu_rail_floors()) and self._tdp_menu_context(),
+            "low_battery_limited": low_battery_locked or (
+                self._battery_charge_low
+                and bool(getattr(self._tdp_backend, "low_battery_pins_rails", False))
+            ),
         }
 
     def _overshoot_clock(self):
@@ -15274,9 +17008,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._start_tdp_guard_loop()
         return recovered
 
-    def _recover_tdp_runtime_transaction(
-        self, resume_control=False, resume_cancelled=None,
-    ) -> bool:
+    def _recover_tdp_runtime_transaction(self) -> bool:
         if not getattr(self._tdp_backend, "safety_locked", False):
             return True
         recover = getattr(self._tdp_backend, "recover_runtime_transaction", None)
@@ -15284,45 +17016,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return True
         try:
             backend = self._tdp_backend
+            backend.read_power_source = _power_source
             if self._capped_ryzenadj_max() is not None and (
                 not getattr(backend, "has_capped_transaction", False)
                 or not self._capped_tdp_owner_clear()
             ):
                 decky.logger.warning("FLIP 1S DS TDP recovery deferred: ownership unconfirmed")
                 return False
-            generation = getattr(self, "_tdp_generation", None)
-            resume = getattr(backend, "resume_ownership", None)
-            resume_ready = getattr(backend, "ownership_resume_ready", None)
-
-            def authorized():
-                return (
-                    self._tdp_backend is backend
-                    and getattr(self, "_tdp_generation", None) == generation
-                    and not getattr(self, "_shutting_down", False)
-                    and (resume_cancelled is None or not resume_cancelled.is_set())
-                    and (self._tdp_control_on() or resume_control)
-                    and self._tdp_write_authorized()
-                    and self._tdp_external_owner is False
-                    and self._firmware_mode() == _CUSTOM_MODE
-                )
-
-            if (
-                callable(resume) and callable(resume_ready) and resume_ready()
-                and authorized()
-                and self._powerstation_detector.tdp_active() is False
-                and (
-                    self._controller_backend.manager != controller_detect.HHD
-                    or self._hhd_tdp_client.current_tdp_enable() is False
-                )
-                and authorized()
-            ):
-                resumed = trace_tdp_operation(
-                    self._tdp_backend, "resume_ownership",
-                    lambda: resume(write_authorized=True),
-                )
-                if isinstance(resumed, dict) and resumed.get("ok"):
-                    decky.logger.info("TDP ownership: %s", resumed.get("detail"))
-                    return True
             result = trace_tdp_operation(
                 self._tdp_backend, "recover", recover,
                 recovery_owner={
@@ -15479,7 +17179,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 return "powerstation"
         except Exception:  # noqa: BLE001
             pass
-        if self._controller_backend.manager != controller_detect.HHD:
+        if not self._hhd_present():
             return None
         try:
             return "hhd" if self._hhd_tdp_client.current_tdp_enable() else None
@@ -15665,8 +17365,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
 
     @staticmethod
     def _apply_result(res) -> dict:
-        return {"requested_w": res.requested_w, "applied_w": res.applied_w,
-                "ok": res.ok, "detail": res.detail}
+        response = {"requested_w": res.requested_w, "applied_w": res.applied_w,
+                    "ok": res.ok, "detail": res.detail}
+        if getattr(res, "failure_kind", None):
+            response["failure_kind"] = res.failure_kind
+        return response
 
     async def set_tdp_watts(
         self, watts: int, scope: str, appid=None,
@@ -15677,7 +17380,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if rejected is not None:
             return rejected
         if (
-            context_appid is not _RPC_CONTEXT_UNSET
+            context_appid is not _RPC_CONTEXT_UNSET and scope != "global"
             and not self._scope_context_is_current(scope, appid, context_appid)
         ):
             return {"requested_w": watts, "applied_w": None, "ok": False,
@@ -15691,16 +17394,383 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if resolved is None:
             return {"requested_w": watts, "applied_w": None, "ok": False,
                     "detail": f"unknown scope: {scope}"}
+        self._note_tdp_choice(resolved, appid)
+        return await self._choose_tdp_watts(watts, resolved, appid)
+
+    async def _choose_tdp_watts(self, watts, scope, appid) -> dict:
         if self._game_power_write_allowed():
             self._clear_eco()  # manual TDP change exits download mode (after scope is valid)
+        self._keep_tdp_watts(watts, scope, appid)
+        return self._apply_result(await self._apply_tdp_now("manual-watts"))
+
+    def _keep_tdp_watts(self, watts, scope, appid, *, on_charger=False) -> None:
+        """Kept even while the chip can't take it. `on_charger`: kept as the charger's, whatever powers it now."""
         if self._game_power_write_allowed():
             self._exit_firmware_mode()  # moving the slider means "I want custom"
-        limits = self._limits()
-        active = self._active_max(limits, read_on_ac())
-        clamped = self._clamp_tdp_request(watts, active)
-        self._tdp_profiles.set_pl1(resolved, clamped, appid=appid)
-        res = await self._apply_tdp_now("manual-watts")
-        return self._apply_result(res)
+        active = self._active_max(self._limits(), on_charger or read_on_ac())
+        self._tdp_profiles.set_pl1(scope, self._clamp_tdp_request(watts, active), appid=appid)
+
+    def _manages_tdp_in_watts(self, *, later=False) -> bool:
+        """`later`: also while Panel does not power the game, or it is not known yet."""
+        return (
+            bool(getattr(self._tdp_backend, "supported", False))
+            and getattr(self._tdp_backend, "unit", "W") == "W"
+            and self._tdp_control_on()
+            and (later or self._game_power_write_allowed())
+            and not self._tdp_yielded
+        )
+
+    def _shares_tdp_with_steam(self) -> bool:
+        return self._manages_tdp_in_watts() and not self._tdp_mirrors_machine()
+
+    def _steam_tdp_sync_state(self) -> dict:
+        """`watts` is None while Panel picks the power by itself: Steam's slider is left alone.
+        `release`: Panel manages no power now, so Steam's slider goes back to how Panel found it.
+        `steams_profile`: the game's own profile, when it came from Steam."""
+        appid = self._current_appid
+        # SteamOS writes what its slider shows: before Panel notes the machine's power, that would replace it.
+        active = self._shares_tdp_with_steam() and self._tdp_write_authorized() and self._tdp_profiles.holds_power(self._kept_source())
+        if self._game_power_write_allowed():
+            release = not self._tdp_control_on() or self._tdp_yielded or self._tdp_mirrors_machine()
+        else:
+            release = self._steam_owns_game_power()
+        # Steam answers by writing its limit again, which has to land after what Panel gives back.
+        release = release and not getattr(self, "_tdp_handing_back", False)
+        state = {
+            "active": active, "appid": appid, "watts": None, "max": None, "release": release,
+            "steams_profile": self._tdp_profiles.steams_game_profile(appid),
+        }
+        if not active:
+            return state
+        levels, maximum, on_ac = self._effective_levels(appid)
+        state.update(
+            watts=None if self._panel_picks_power(appid) else int(levels["pl1"]),
+            max=int(min(maximum, self._active_max(self._safe_limits(), on_ac))),
+        )
+        return state
+
+    async def get_steam_tdp_sync(self) -> dict:
+        self._init()
+        state = await asyncio.to_thread(self._steam_tdp_sync_state)
+        self._steam_tdp_announced = state  # what the slider acts on: any later change is announced
+        return state
+
+    async def get_steam_slider_loans(self) -> dict:
+        self._init()
+        loans = self._settings.get("steam_slider_loans")
+        return loans if isinstance(loans, dict) else {}
+
+    async def keep_steam_slider_loans(self, loans) -> bool:
+        """How Steam's slider was before Panel moved it. Steam's own storage loses it if Steam restarts right after.
+        False: not on the disk yet, so the slider has to wait."""
+        self._init()
+        if not isinstance(loans, dict):
+            return False
+        self._settings["steam_slider_loans"] = loans
+        return self._store.save_or_keep(self._settings)
+
+    async def adopt_steam_tdp(
+        self, watts, context_appid=None, game_only=False, age_s=0.0, left_behind=False,
+    ) -> dict:
+        """`watts` None: the user turned Steam's limit off. `game_only`: in the game's own Steam profile;
+        None while Steam does not say, so it goes wherever the game takes its power from.
+        `age_s`: how long ago it was moved. `left_behind`: in a game that has closed or opened since."""
+        self._init()
+        if game_only is False and self._tdp_own_since.get(str(context_appid), 0.0) > time.monotonic() - age_s:
+            # The game still followed the global power when this was moved.
+            return await self._keep_steam_tdp_left_behind(watts, None, False, age_s)
+        appid, moved_at = self._current_appid, time.monotonic() - age_s
+        if context_appid != appid:
+            if left_behind:
+                return await self._keep_steam_tdp_left_behind(watts, context_appid, game_only, age_s)
+            return {"ok": False, "detail": "stale-context"}
+        # Steam's download mode does not count here: its power is also a value the user can
+        # pick, and choosing watts ends it.
+        store = self._tdp_profiles
+        ownership = self._game_power_owner_state()
+        owner = ownership["owner"]
+        later = (owner == "steam" and game_only is False) or (owner == "unresolved" and not game_only)
+        # The global slider, moved in a game given to Steam: Panel's once the game closes.
+        past_the_game = later and owner == ownership["explicit_owner"]
+        target = self._steam_edit_target(appid, game_only, past_the_game)
+        if self._tdp_chosen_since(moved_at, target):
+            return {"ok": False, "detail": "superseded"}
+        # Edited in the global profile: the one the game got from Steam no longer counts.
+        applies = None if game_only is False and store.steams_game_profile(appid) is not None else appid
+        managed, holding, unchosen = await asyncio.to_thread(lambda: (
+            self._manages_tdp_in_watts(later=later), self._tdp_idle_reason() is None, self._tdp_mirrors_machine(applies),
+        ))
+        if self._current_appid != appid:
+            return await self._keep_steam_tdp_left_behind(watts, appid, game_only, time.monotonic() - moved_at)
+        if self._game_power_owner_state()["owner"] != owner:
+            return {"ok": False, "detail": "stale-context"}
+        if self._tdp_chosen_since(moved_at, target):
+            return {"ok": False, "detail": "superseded"}
+        managed = managed and self._tdp_control_on() and not self._tdp_yielded
+        game_only = game_only and appid is not None
+        if not managed or (unchosen and (later or (game_only and not holding))):
+            return {"ok": False, "detail": "inactive"}
+        unlimited = watts is None
+        watts = self._steam_tdp_watts(watts)
+        rejected = self._reject_over_capped_tdp(watts)
+        if rejected is not None:
+            return rejected
+        if unchosen and not game_only:
+            self._leave_steams_game_profile(appid, moved_at)
+            return await self._take_machine_power_from_steam(watts, holding)
+        if later or self._game_power_write_allowed():
+            self._clear_eco()
+        with store.saved_together():
+            if game_only:
+                store.enter_steams_game_profile(appid)
+            elif game_only is False:
+                self._leave_steams_game_profile(appid, moved_at)
+            self._note_tdp_choice("global" if target is None else "game", target, moved_at)
+            scope = self._end_auto_tdp_for(target)
+            # Without a limit there is none on either power source.
+            self._keep_tdp_watts(watts, scope, target, on_charger=unlimited)
+        if scope == "global" and not later:
+            await self._offload_call(lambda: self._leave_named_mode_for_steam(watts))
+        return {**self._apply_result(await self._apply_tdp_now("manual-watts")), "scope": scope}
+
+    def _steam_tdp_watts(self, watts) -> int:
+        # The extra range past the maker's maximum is only for watts asked of Panel.
+        maximum = self._active_max(self._safe_limits(), True)
+        return maximum if watts is None else min(int(watts), maximum)
+
+    def _note_tdp_choice(self, scope=None, appid=None, now=None) -> None:
+        """Without a scope it counts for every profile."""
+        profile = str(appid) if scope == "game" and appid is not None else scope
+        now = now or time.monotonic()
+        self._tdp_chosen_at = {**self._tdp_chosen_at, profile: now}
+        if profile not in (None, "global") and self._tdp_profiles.is_following_global(profile):
+            self._tdp_own_since = {**self._tdp_own_since, profile: now}
+        self._tdp_profiles.note_chosen_at(_current_boot_id(), self._tdp_chosen_at, self._tdp_own_since)
+
+    def _tdp_chosen_since(self, moment, target) -> bool:
+        return any(self._tdp_chosen_at.get(profile, 0.0) > moment for profile in (None, target or "global"))
+
+    def _leave_steams_game_profile(self, appid, moved_at) -> None:
+        self._tdp_profiles.leave_steams_game_profile(appid, keep=self._tdp_chosen_at.get(str(appid), 0.0) > moved_at)
+
+    def _steam_edit_target(self, appid, game_only, past_the_game):
+        """The game whose profile an edit made in Steam belongs to, or None for the global one."""
+        store = self._tdp_profiles
+        if appid is None or past_the_game:
+            return None
+        if game_only is False and store.steams_game_profile(appid) is not None:
+            return None
+        return appid if game_only or not store.is_following_global(appid) else None
+
+    def _end_auto_tdp_for(self, target) -> str:
+        store, scope = self._tdp_profiles, "global" if target is None else "game"
+        running = store.auto_tdp(self._current_appid)
+        if store.auto_tdp(target):
+            store.set_auto_tdp(scope, False, appid=target)
+        if running and not store.auto_tdp(self._current_appid):
+            self._reset_auto_session("disabled")
+        return scope
+
+    async def _keep_steam_tdp_left_behind(self, watts, appid, game_only, age_s) -> dict:
+        """For the profile it was moved in, never for the one that applies now."""
+        store, moved_at = self._tdp_profiles, time.monotonic() - age_s
+        watts = self._steam_tdp_watts(watts)
+        managed = await asyncio.to_thread(self._manages_tdp_in_watts, later=True)
+        steams = self._steam_powers_game(appid, game_only)
+        target = self._steam_edit_target(appid, game_only, steams)
+        if self._tdp_chosen_since(moved_at, target):
+            return {"ok": False, "detail": "superseded"}
+        if (
+            self._reject_over_capped_tdp(watts) is not None
+            or (steams and game_only is not False)
+            or (target is None and store.mirrors_machine(None))
+            or not (managed and self._tdp_control_on() and not self._tdp_yielded)
+        ):
+            return {"ok": False, "detail": "inactive"}
+        with store.saved_together():
+            if game_only and appid is not None:
+                store.enter_steams_game_profile(appid)
+            elif game_only is False:
+                self._leave_steams_game_profile(appid, moved_at)
+            scope = self._end_auto_tdp_for(target)
+            store.set_pl1(scope, self._clamp_tdp_request(watts, self._active_max(self._limits(), True)), appid=target)
+        return {**self._apply_result(await self._apply_tdp_now("steam-sync")), "scope": scope}
+
+    def _steam_rails(self, watts) -> tuple:
+        return (self._clamp_tdp_request(watts, self._active_max(self._limits(), True)),) * 3
+
+    def _owe_steams_choice(self, rails) -> None:
+        """The firmware mode found before does not count any more either."""
+        store = self._tdp_profiles
+        for owed in filter(store.owes, store.loans):
+            store.lend(owed, own=list(rails), mode=None, doubted_boot=None)
+
+    def _leave_named_mode_for_steam(self, watts) -> None:
+        """SteamOS cannot write its limit in a named mode: back in it, the chip would not match Steam's slider."""
+        store = self._tdp_profiles
+        modes = [loan.get("mode") for source, loan in store.loans.items() if store.owes(source)]
+        if modes and _CUSTOM_MODE not in modes and self._tdp_backend.read_profile() == _CUSTOM_MODE:
+            self._tdp_backend.disown()
+            self._owe_steams_choice(self._steam_rails(watts))
+
+    async def _take_machine_power_from_steam(self, watts, holding) -> dict:
+        """Nothing chosen in Panel: what the user picks in Steam is the machine's power, for Panel to leave behind."""
+        store, source, rails = self._tdp_profiles, self._kept_source(), self._steam_rails(watts)
+        if holding:
+            await self._offload_call(self._tdp_backend.disown)
+            if not store.seed_pending or not self._tdp_control_on():
+                return {"ok": False, "detail": "superseded"}
+            self._owe_steams_choice(rails)
+        else:
+            store.forget_returned()
+        store.see(source, rails)
+        store.mirror_machine_power(*self._within_limits(rails))
+        if not holding:
+            return {"ok": False, "detail": "inactive"}
+        return self._apply_result(await self._apply_tdp_now("steam-sync"))
+
+    async def leave_steam_game_profile(self, appid, keep=False, seen=None) -> bool:
+        """The user switched the game's own profile off in Steam: back to the global power, unless Panel's was
+        chosen after that (`keep`, or no longer the one `seen` when that was decided)."""
+        self._init()
+        keep = keep or (seen is not None and seen != self._tdp_profiles.steams_game_profile(appid))
+        if appid != self._current_appid or not self._tdp_profiles.leave_steams_game_profile(appid, keep):
+            return False
+        if await asyncio.to_thread(self._manages_tdp_in_watts):
+            await self._apply_tdp_now("steam-sync")
+        return True
+
+    async def prepare_steam_tdp_release(self, steam_max=None, steam_watts=None) -> bool:
+        """SteamOS rewrites the rails when its limit goes back: that is not the machine's own power."""
+        self._init()
+        self._steam_release_until, self._steam_release_max = time.monotonic() + _STEAM_RELEASE_S, steam_max
+        if not self._steam_releasing:
+            await self._offload_call(lambda: self._expect_steams_answer(steam_max, steam_watts))
+        self._steam_releasing = True
+        return True
+
+    def _expect_steams_answer(self, steam_max, steam_watts) -> None:
+        """Watts picked elsewhere since Panel gave the power back are the ones to put back after SteamOS answers."""
+        store, (source, reading, rails) = self._tdp_profiles, self._look_at_power()
+        if store.owes(source):
+            return
+        loan = store.loan(source) or {}
+        own, mode = loan.get("own") or store.seen(source), loan.get("mode") or (reading and reading[0])
+        if (
+            rails and rails != (steam_watts,) * 3  # SteamOS may write its slider late
+            and reading[0] in (None, _CUSTOM_MODE) and self._steam_lifted_power(steam_max) is False
+            and (own is None or rails != tuple(own))
+        ):
+            own, mode = rails, None
+        if own:
+            store.give_back(source, own, mode, _current_boot_id(), steam_max)
+
+    def _recall_tdp_moments(self) -> None:
+        """What the profiles' file tells about before this start, once it can be read."""
+        store = self._tdp_profiles
+        chosen_at, own_since = store.chosen_at(_current_boot_id())
+        self._tdp_chosen_at, self._tdp_own_since = {**chosen_at, **self._tdp_chosen_at}, {**own_since, **self._tdp_own_since}
+        self._watts_before_start = None if self._settings.get("eco_enabled") else store.known_watts()
+        self._resume_steam_release()
+
+    def _resume_steam_release(self) -> None:
+        """Stopped before SteamOS answered: its maximum may be in the chip, or about to be."""
+        store, now = self._tdp_profiles, time.monotonic()
+        for source, loan in store.loans.items():
+            if not loan.get("back_at"):
+                continue
+            boot, at = loan["back_at"]
+            if boot == _current_boot_id() and 0 <= now - at < _RESTART_S:
+                self._steam_release_until, self._steam_release_max = now + _STEAM_RELEASE_S, loan.get("steam_max")
+            else:
+                store.settle(source)
+
+    def _power_tops(self) -> list:
+        readings = self._power_look[0].surfaces.get(self._tdp_backend.name, {})
+        return [readings[rail].max_w if rail in readings else None for rail in ("pl1", "pl2", "pl3")]
+
+    def _steam_lifted_power(self, steam_max) -> bool | None:
+        """SteamOS answers its limit going off with the machine's maximum on every rail, each as far as it goes.
+        Any other power is someone's choice."""
+        observation, rails = self._power_look
+        readings, tops = observation.surfaces.get(self._tdp_backend.name, {}), self._power_tops()
+        partial = [readings[rail].applied_w if rail in readings else None for rail in ("pl1", "pl2", "pl3")]
+        if rails is None and (all(partial) or not any(partial)):
+            return None  # not known: looked at again later
+        primary = readings.get(self._tdp_backend.primary_rail)
+        limits = self._safe_limits()
+        # Steam keeps the charger's maximum on battery too.
+        maximums = {steam_max, limits.max_ac_w, self._active_max(limits, read_on_ac()), primary and primary.max_w} - {None}
+        lifted = any(
+            all(watts in (None, min(maximum, top or maximum)) for watts, top in zip(rails or partial, tops))
+            for maximum in maximums
+        )
+        return lifted and (rails is not None or None)
+
+    def _watch_steams_answer(self) -> None:
+        if self._tdp_control_on() and not self._tdp_mirrors_machine():
+            return
+        if time.monotonic() < self._steam_release_until:
+            self._undo_steams_answer(self._steam_release_max)
+        elif self._steam_release_until:
+            self._undo_steams_answer(self._steam_release_max)  # it may have answered since the last look
+            self._forget_returned()
+
+    def _forget_returned(self) -> None:
+        """SteamOS will not answer any more. On a power source the machine has left since, it may have: that is still owed."""
+        store, here, top = self._tdp_profiles, self._kept_source(), self._steam_release_max
+        self._steam_release_until = 0.0
+        for source, loan in store.loans.items():
+            if source != here and top and not store.owes(source):
+                panel = [_CUSTOM_MODE if loan.get("mode") else None, dict.fromkeys(("pl1", "pl2", "pl3"), top)]
+                store.lend(source, back_at=None, giving=True, panel=panel)
+        store.forget_returned()
+
+    def _undo_steams_answer(self, steam_max) -> dict:
+        """With no limit SteamOS leaves the machine at its maximum, not at the power it had. It answers once: from
+        there on any power is someone's choice."""
+        store, (source, reading, rails) = self._tdp_profiles, self._look_at_power()
+        loan, owed = store.loan(source) or {}, store.owes(source)
+        own, mode = loan.get("own") or store.seen(source), loan.get("mode")
+        lifted = self._steam_lifted_power(steam_max)
+        if not own or lifted is False or (rails and not owed and rails == tuple(own)):
+            return {"ok": False, "detail": "inactive"}
+        # Until it is confirmed, the machine is owed that power again.
+        before = [_CUSTOM_MODE if mode else None, dict(zip(("pl1", "pl2", "pl3"), own))]
+        store.lend(source, own=list(own), mode=mode, back_at=None, giving=True, panel=reading if rails else before)
+        if lifted is None or not self._give_power_back():
+            return {"ok": False, "detail": "inactive"}
+        self._forget_returned()
+        return {"ok": True}
+
+    async def restore_tdp_after_steam_sync(self, steam_limited=False, steam_max=None) -> dict:
+        """Moving Steam's slider makes SteamOS flatten the rails to one value: put Panel's
+        back at once instead of counting it as another manager fighting us."""
+        self._init()
+        self._steam_releasing = False
+        state = await asyncio.to_thread(self._steam_tdp_sync_state)
+        mirrors = self._game_power_write_allowed() and self._tdp_mirrors_machine() and not self._tdp_yielded
+        if state["release"] and (mirrors or not self._tdp_control_on()):
+            if steam_limited:
+                self._forget_returned()  # its limit stays on, so there is no maximum to undo
+                return {"ok": False, "detail": "inactive"}
+            if time.monotonic() >= self._steam_release_until:
+                return {"ok": False, "detail": "inactive"}
+            return await self._offload_call(lambda: self._undo_steams_answer(steam_max))
+        elif not state["active"]:
+            return {"ok": False, "detail": "inactive"}
+        self._tdp_reconcile_memory = replace(self._tdp_reconcile_memory, drift_times=())
+        return self._apply_result(await self._apply_tdp_now("steam-sync"))
+
+    async def _announce_tdp_choice(self) -> None:
+        try:
+            state = await asyncio.to_thread(self._steam_tdp_sync_state)
+            if state == self._steam_tdp_announced:
+                return
+            self._steam_tdp_announced = state
+            await _emit_to_frontend(_TDP_CHOICE_EVENT)
+        except Exception:  # noqa: BLE001
+            self._steam_tdp_announced = None
 
     async def set_gpu_level(
         self, level, scope: str, appid=None,
@@ -15749,7 +17819,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         """Toggle a game between its own TDP profile and following the global one,
         keeping its stored values (never deletes). Re-applies and returns full state."""
         self._init()
-        if not self._game_power_write_allowed():
+        if not self._tdp_control_on() or not self._game_power_write_allowed():
             return await self._read_tdp_state()
         if (
             context_appid is not _RPC_CONTEXT_UNSET
@@ -15759,6 +17829,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         ):
             return await self._read_tdp_state()
         if appid is not None:
+            self._note_tdp_choice("game", appid)
             self._clear_eco()
             appid = str(appid)
             self._set_current_appid(appid)
@@ -15793,6 +17864,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         valid = set(self._firmware_choices()) | {_CUSTOM_MODE}
         if mode not in valid:
             return await self.get_tdp_state()
+        self._note_tdp_choice()
         self._clear_eco()
         previous = self._firmware_mode()
         self._settings["firmware_mode"] = mode
@@ -15812,7 +17884,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
     ) -> dict:
         self._init()
         if (
-            context_appid is not _RPC_CONTEXT_UNSET
+            context_appid is not _RPC_CONTEXT_UNSET and scope != "global"
             and not self._scope_context_is_current(scope, appid, context_appid)
         ):
             return {"requested_w": 0, "applied_w": None, "ok": False,
@@ -15830,6 +17902,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._clear_eco()
         if self._game_power_write_allowed():
             self._exit_firmware_mode()
+        self._note_tdp_choice(resolved, appid)
         self._tdp_profiles.set_offsets(resolved, off2, off3, appid=appid)
         res = await self._apply_tdp_now("manual-levels")
         # requested_w/applied_w reflect resulting sustained pl1 (readback), not the offsets
@@ -15935,6 +18008,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         limits = self._automatic_limits()
         active = self._active_max(limits, read_on_ac())
         requested = self._clamp_tdp_request(watts, active)
+        self._note_tdp_choice(resolved, appid)
         self._tdp_profiles.apply_preset(resolved, requested, boost, appid=appid)
         res = await self._apply_tdp_now("preset")
         return self._apply_result(res)
@@ -16110,9 +18184,18 @@ class Plugin(AmbientRpc, HudV2Rpc):
         except Exception:  # noqa: BLE001
             pass
 
+    def _release_game_hdr(self) -> None:
+        lock = getattr(self, "_hdr_lock", None)
+        if lock is not None and lock.acquire(blocking=False):
+            try:
+                self._hdr_backend.reconcile(False)
+            except Exception:
+                decky.logger.warning("Could not release game HDR")
+            finally:
+                lock.release()
+
     def _restore_color_safe(self) -> None:
-        """Clear any applied color LUT (back to the panel's native look) so a
-        disabled/uninstalled plugin leaves no lingering color. Guarded."""
+        """Clear any applied color LUT when Panel is disabled or uninstalled."""
         try:
             cb = getattr(self, "_color_backend", None)
             if cb is not None and cb.supported:
@@ -16145,6 +18228,16 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
 
     def _record_audio_apply_failure(self, detail) -> None:
+        reason = detail.get("reason")
+        if not self._audio_apply_failures or reason != (self._audio_last_apply or {}).get("reason"):
+            if reason == "target_link_not_confirmed":
+                self._health_signal("audio_eq_link_unconfirmed")
+                if detail.get("mono_bluetooth_link"):
+                    self._health_signal("audio_eq_link_bluetooth_mono")
+            elif reason == "target_link_retry_exhausted":
+                self._health_signal("audio_eq_link_exhausted")
+            elif reason != "service_restart_backoff":
+                self._health_signal("audio_eq_apply_failed")
         self._audio_last_apply = dict(detail)
         self._audio_apply_failures += 1
         if (
@@ -16158,6 +18251,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
             )
 
     def _reapply_audio_sync(self) -> None:
+        with self._audio_probe():
+            self._reapply_audio_reads()
+
+    def _reapply_audio_reads(self) -> None:
         try:
             if not self._settings.get("audio_eq_enabled"):
                 return
@@ -16173,6 +18270,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 self._record_audio_apply_failure(detail)
             else:
                 if self._audio_apply_failures:
+                    self._health_signal("audio_eq_reapplied")
                     self._log_audio_transition("recovered", failures=self._audio_apply_failures)
                 self._audio_apply_failures = 0
                 self._audio_runtime_expected = True
@@ -16219,8 +18317,19 @@ class Plugin(AmbientRpc, HudV2Rpc):
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
 
-    def _audio_check(self) -> dict:
-        """Off-loop probe for the watcher: active route + confirmed EQ ownership."""
+    def _audio_check(self) -> dict | None:
+        """Off-loop probe for the watcher: active route + confirmed EQ ownership. None while nothing has changed."""
+        changed = getattr(self._audio, "changed", None)
+        if callable(changed) and not changed() and _monotonic() < self._audio_settled_until:
+            return None
+        with self._audio_probe():
+            return self._audio_check_reads()
+
+    def _audio_probe(self):
+        probe = getattr(self._audio, "probe", None)
+        return probe() if callable(probe) else contextlib.nullcontext()
+
+    def _audio_check_reads(self) -> dict:
         active = self._audio.is_active()
         if active:
             sync_state = getattr(self._audio, "sync_state", None)
@@ -16242,8 +18351,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
         """While the EQ is enabled, keep it live with the QAM closed: re-apply when the
         output route changes (headphones ↔ speakers, each keeps its own curve) OR when our
         sink is no longer the default (WirePlumber re-picked the physical device on
-        resume/hotplug → the effect silently dropped). Cheap: one off-loop probe every few
-        seconds; _reapply_audio is diff-gated so a stable state does no audible work."""
+        resume/hotplug → the effect silently dropped). The full probe spawns several tools, so
+        a settled output is only probed again when the sound server announces a change."""
         while True:
             try:
                 await asyncio.sleep(_AUDIO_POLL_S)
@@ -16254,6 +18363,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
                         self._audio_cleanup_pending = True
                     self._audio_runtime_expected = False
                     self._audio_route_last = None
+                    self._audio_settled_until = 0.0
                     if self._audio_cleanup_pending:
                         await self._offload_call(self._restore_audio_safe)
                     continue
@@ -16263,7 +18373,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 if failures and now < self._audio_watch_resume_at:
                     continue
                 probe = await self._offload_call(self._audio_check)
+                if probe is None:
+                    continue
                 self._journal_audio_volume(probe.get("volume"))
+                self._audio_settled_until = 0.0
                 if not probe["active"] or probe["route"] != self._audio_route_last:
                     self._log_audio_transition(
                         "watch", route=probe["route"], previous=self._audio_route_last,
@@ -16271,6 +18384,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     )
                     self._audio_route_last = probe["route"]
                     self._reapply_audio()
+                elif not failures:
+                    self._audio_settled_until = now + _AUDIO_RECHECK_S
                 self._audio_watch_resume_at = now + min(
                     _AUDIO_RETRY_MAX_S, _AUDIO_POLL_S * 2 ** min(failures, 5)
                 )
@@ -16299,6 +18414,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
             }
 
     def _audio_state(self) -> dict:
+        with self._audio_probe():
+            return self._audio_state_reads()
+
+    def _audio_state_reads(self) -> dict:
         route = self._current_route()
         eff = self._effective_audio(route)
         apply_diagnostics = getattr(self._audio, "apply_diagnostics", None)
@@ -16551,9 +18670,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._on_resume_detected(event.get("suspend_seconds"))
             self._reset_auto_session("resume")
         if event.get("event") in ("resume_detected", "ac_changed"):
-            expedite = getattr(self._tdp_backend, "expedite_handoff_retry", None)
-            if callable(expedite):
-                expedite()
+            self._expedite_handoff_retry()
         encoded = json.dumps(event, sort_keys=True, separators=(",", ":"))
         log = (
             decky.logger.warning
@@ -16583,9 +18700,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._steam_class_bridge_report = recorded
         return True
 
-    async def get_theme_class_map_reload(self) -> dict:
+    async def get_theme_class_map_reload(self, bundler: str | None = None) -> dict:
         self._init()
         try:
+            rewritten = await self._offload_theme_call(lambda: self._retranslate_installed_themes(bundler))
+            if rewritten:
+                decky.logger.info("Re-translated %s theme(s) for a %s build of Steam", len(rewritten), bundler)
             names = await self._offload_theme_call(
                 lambda: theme_class_translation.pending_reload(self._theme_receipts_path())
             )
@@ -16605,10 +18725,10 @@ class Plugin(AmbientRpc, HudV2Rpc):
             return {"ok": False}
         return {"ok": True}
 
-    def _retranslate_installed_themes(self) -> list[str]:
+    def _retranslate_installed_themes(self, bundler: str | None = None) -> list[str]:
         root = self._themes_root()
         with theme_packages.theme_mutation_lock(root):
-            return theme_class_translation.retranslate_installed(root, self._theme_receipts_path())
+            return theme_class_translation.retranslate_installed(root, self._theme_receipts_path(), bundler)
 
     def _support_steam_inventory(self) -> dict:
         service = getattr(self, "_steam_inventory_compat", None)
@@ -16640,15 +18760,27 @@ class Plugin(AmbientRpc, HudV2Rpc):
             decky.logger.info("Startup stopped: plugin is shutting down")
 
     async def _startup(self) -> None:
+        if self._configured_analytics_token():
+            self._analytics_start = asyncio.create_task(self.product_analytics_enabled())
         self._start_journal()
         self._init()
         # Single-worker executor for subprocess-backed applies (gamescopectl /
         # systemctl / ryzenadj) → keeps them off the event loop AND serialised.
         # Created here (not _init) so unit tests that never call _main run inline.
         self._ensure_apply_executor()
+        try:
+            woken = self._game_freezer().recover()
+            if woken:
+                decky.logger.warning("Woke %s game processes an earlier run left frozen", woken)
+        except Exception as error:  # noqa: BLE001
+            decky.logger.warning("Frozen game recovery failed (%s)", type(error).__name__)
+        await self._retire_older_copies()
         if self._monitor_only_power_fans():
             self._passive_sleep_cleanup_pending = True
             await self._offload_call(self._retire_sleep_core_guard)
+        elif self._on_gpd_win5():
+            if not await self._offload_call(self._ensure_gpd_sleep_guard):
+                decky.logger.warning("GPD sleep guard migration pending")
         await self._offload_call(self._recover_recognised_desktop_migration)
         await self._recover_tdp_startup_state()
         await self._probe_tdp_backend(force=True)
@@ -16661,8 +18793,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     retired.get("detail"),
                 )
         self._theme_executor = ThreadPoolExecutor(max_workers=1)
+        self._theme_channel_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="theme-channels")
         self._theme_accepting_work = True
         try:
+            # Made once here, before two workers could each make their own.
+            await self._offload_theme_call(self._theme_channels)
             recovered = await self._offload_theme_call(
                 lambda: theme_packages.recover_theme_transactions(
                     self._themes_root(),
@@ -16733,6 +18868,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             self._start_auto_loop()
             self._start_audio_loop()
             self._start_support_watch()
+            self._start_legion_controller_recovery()
             self._start_engine_updates()
             # Built off the loop: it reads the catalog, the library and the pet from disk.
             await asyncio.to_thread(self._pixel_runtime)
@@ -16748,8 +18884,27 @@ class Plugin(AmbientRpc, HudV2Rpc):
         except Exception as e:  # noqa: BLE001
             decky.logger.error("TDP startup failed: %s", e)
 
+    def _stop_analytics(self) -> None:
+        self._health_inbox = None
+        if self._analytics_start:
+            self._analytics_start.cancel()
+            self._analytics_start = None
+        self._analytics_loop = None
+        self._health_pending = None
+        self._deferred_analytics = None
+        if self._health_timer:
+            self._health_timer.cancel()
+            self._health_timer = None
+        if self._analytics_task is not None:
+            self._analytics_task.cancel()
+        if self._product_analytics is not None:
+            self._product_analytics.close()
+        self._product_analytics = None
+
     async def _unload(self) -> None:
         started = time.monotonic()
+        self._analytics_disabled = True
+        self._stop_analytics()
 
         def stage(name):
             decky.logger.info(
@@ -16757,12 +18912,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             )
 
         decky.logger.info("Shutdown stage unload:begin")
-        self._stop_pulse()
-        self._prepare_shutdown()
+        self._shutdown_hardware("unload")
         stage("prepared")
-        # A frozen game never outlives Panel.
-        if getattr(self, "_freezer", None) is not None:
-            self._freezer.resume()
         if getattr(self, "_screen_sleep", None) is not None:
             if self._eco_watch_task is not None:
                 self._eco_watch_task.cancel()
@@ -16774,24 +18925,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
         stage("accessories")
         await self._stop_remote_access()
         stage("remote")
-        try:
-            drained = self._drain_offloaded_sync(_SHUTDOWN_DRAIN_TIMEOUT_S)
-            if drained:
-                decky.logger.info("Shutdown stage unload:drained")
-                self._perform_shutdown_handoff("unload")
-                self._shutdown_apply_executor()
-            else:
-                decky.logger.warning("Shutdown stage unload:drain-timeout")
-                self._handoff_after_drain_timeout("unload")
-        finally:
-            self._shutdown_controller_action_executor()
-            self._finish_theme_shutdown_sync()
         await self._stop_steam_inventory_compat()
         stage("inventory")
         decky.logger.info("Panel de Control unloaded")
         self._stop_journal()
 
     def _start_journal(self) -> None:
+        self._running_version = read_version()
         if journal.active is not None:
             return
         runtime_dir = getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", "")
@@ -16808,24 +18948,53 @@ class Plugin(AmbientRpc, HudV2Rpc):
             decky.logger.error("Journal unavailable: %s", error)
             return
         journal.active = diary
-        self._loop_watchdog = journal.LoopWatchdog(diary)
+        self._loop_watchdog = journal.LoopWatchdog(diary, signal=self._health_signal)
         self._loop_watchdog_task = asyncio.get_running_loop().create_task(self._loop_watchdog.beat())
         self._loop_watchdog.start()
         diary.write(
             "INFO",
             "session",
             "start",
-            version=read_version(),
+            version=self._running_version,
             decky=os.environ.get("DECKY_VERSION"),
         )
+
+        startup = self._analytics_start
+
+        def on_unclean(end):
+            diary.write("WARNING", "session", "previous_unclean_end", **end)
+            signal = "previous_unclean_reboot" if end.get("system_rebooted") else "previous_unclean_end"
+
+            def after_read(task):
+                if task is self._analytics_start and not task.cancelled() and task.result():
+                    self._queue_health(signal)
+
+            if startup:
+                startup.get_loop().call_soon_threadsafe(startup.add_done_callback, after_read)
+
         self._pulse = pulse.Pulse(
             diary.directory,
             context=self._pulse_context,
             recent=diary.latest,
             lifecycle=lambda: getattr(self, "_lifecycle_recent", None) or [],
-            on_unclean=lambda end: diary.write("WARNING", "session", "previous_unclean_end", **end),
+            on_unclean=on_unclean,
+            on_sample=self._watch_steam_interface(diary),
         )
         self._pulse.start()
+
+    @staticmethod
+    def _watch_steam_interface(diary):
+        detector = steam_ui_runaway.RunawayDetector(steam_ui_runaway.game_has_window)
+
+        def on_sample(sample):
+            evidence = detector.observe(sample)
+            if evidence is None:
+                return
+            process = evidence.pop("process")
+            diary.write("WARNING", "steam_ui", "runaway", **evidence)
+            diary.write("WARNING", "steam_ui", "restarted", result=steam_ui_runaway.restart_interface(process))
+
+        return on_sample
 
     def _pulse_mark(self, step, *, sync=True, **detail) -> None:
         beat = getattr(self, "_pulse", None)
@@ -16841,6 +19010,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
         if beat is not None:
             beat.stop()
 
+    @staticmethod
+    def _support_clock() -> float:
+        # A cached pre-sleep sample must age while the machine is suspended.
+        return time.monotonic() + (read_suspend_time() or 0.0)
+
     def _pulse_context(self) -> dict:
         sample = getattr(self, "_support_last_sample", None) or {}
         return {
@@ -16848,13 +19022,15 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "themes": getattr(self, "_support_active_themes", None),
             "eco_enabled": bool(self._settings.get("eco_enabled", False)),
             "support_sample_age_s": (
-                round(max(0.0, time.monotonic() - sample["sampled_at_monotonic"]), 1)
-                if sample.get("sampled_at_monotonic") is not None else None
+                round(max(0.0, self._support_clock() - sample["sampled_at_boot"]), 1)
+                if sample.get("sampled_at_boot") is not None else None
             ),
             # Panel's own eco screen-off; the sample's `screen` is the kernel's DPMS readback.
             "screen_asleep": getattr(getattr(self, "_screen_sleep", None), "asleep", None),
             "tdp_reason": getattr(self, "_tdp_reason", None) or None,
-            **{key: sample.get(key) for key in ("tdp_w", "w", "cpu_c", "gpu_c", "rpm", "ac")},
+            **{key: sample.get(key) for key in (
+                "tdp_w", "w", "cpu_c", "gpu_c", "rpm", "ac", "bat", "energy_now_mwh", "battery_status",
+            )},
         }
 
     @staticmethod
@@ -16924,27 +19100,54 @@ class Plugin(AmbientRpc, HudV2Rpc):
         except Exception as error:  # noqa: BLE001
             decky.logger.warning("Engine updates stopped: %s", error)
 
-    def _read_support_context(self) -> dict:
+    @staticmethod
+    def _plugin_paths() -> tuple[str, str]:
         home = getattr(decky, "DECKY_USER_HOME", None) or os.path.expanduser("~")
         homebrew = os.path.join(home, "homebrew")
-        return journal_context.context_snapshot(
-            os.path.join(homebrew, "plugins"),
-            os.path.join(homebrew, "settings", "loader.json"),
-            self._run_capture,
-        )
+        return os.path.join(homebrew, "plugins"), os.path.join(homebrew, "settings", "loader.json")
+
+    def _read_support_context(self) -> dict:
+        return journal_context.context_snapshot(*self._plugin_paths(), self._run_capture)
+
+    def _read_tdp_rival_plugins(self) -> list[str]:
+        inventory = journal_context.plugin_inventory(*self._plugin_paths())
+        return journal_context.tdp_plugins(journal_context.rivals(inventory, []))
+
+    def _read_tdp_rivals(self, fresh=False) -> list[str]:
+        """Everyone else set to manage the TDP right now."""
+        self._tdp_rival_plugins = self._read_tdp_rival_plugins()
+        return [*self._tdp_rival_plugins, *(["Handheld Daemon"] if self._hhd_manages_tdp(fresh) else [])]
+
+    def _hhd_present(self) -> bool:
+        return self._hhd_tdp_managed or self._controller_backend.manager == controller_detect.HHD
+
+    def _hhd_manages_tdp(self, fresh=False) -> bool:
+        # Started after Panel, it only shows when asked, and only a fight is reason to ask.
+        if not (fresh or self._hhd_present()):
+            return False
+        now = time.monotonic()
+        if not fresh and now < self._hhd_tdp_due_at:
+            return self._hhd_tdp_managed
+        managing = self._hhd_tdp_client.current_tdp_enable()
+        self._hhd_tdp_due_at = now + _HHD_TDP_POLL_S
+        self._hhd_tdp_misses = self._hhd_tdp_misses + 1 if managing is None else 0
+        # A missed answer (the daemon restarting) is not a daemon that let go.
+        if managing is not None or self._hhd_tdp_misses >= _HHD_TDP_MISSES:
+            self._hhd_tdp_managed = managing is True
+        return self._hhd_tdp_managed
 
     async def _support_sample(self) -> dict:
         power = await self.get_power_draw()
+        gpu_mhz = None
+        if self._current_appid and power.get("gpu_busy") is not None:
+            gpu_mhz = await asyncio.to_thread(self._power_reader.busy_clock_mhz)
         fans = await self.get_fan_state()
         cpu_c, gpu_c = extract_cpu_gpu_temps(fans)
-        rpm = next(
-            (fan.get("rpm") for fan in (fans.get("fans") or []) if isinstance(fan, dict)),
-            None,
-        )
+        rpms = [fan.get("rpm") for fan in (fans.get("fans") or []) if isinstance(fan, dict)]
         try:
-            battery = (await asyncio.to_thread(self._battery.read)).get("percent")
+            battery = await asyncio.to_thread(self._battery.read) or {}
         except Exception:  # noqa: BLE001
-            battery = None
+            battery = {}
         watts = power.get("watts")
         return {
             "game": self._current_appid,
@@ -16954,11 +19157,39 @@ class Plugin(AmbientRpc, HudV2Rpc):
             "control": (power.get("ownership") or {}).get("status"),
             "w": round(watts, 1) if isinstance(watts, (int, float)) else None,
             "gpu_busy": power.get("gpu_busy"),
+            "gpu_mhz": gpu_mhz,
             "cpu_c": cpu_c,
             "gpu_c": gpu_c,
-            "rpm": rpm,
-            "bat": battery,
+            "rpm": rpms[0] if rpms else None,
+            "fan_rpms": rpms,
+            "bat": battery.get("percent"),
+            "energy_now_mwh": battery.get("energy_now_mwh"),
+            "battery_status": battery.get("status"),
         }
+
+    async def _journal_support_sample(self, diary) -> dict | None:
+        self._support_resume_pending = False
+        start = read_suspend_time()
+        sample = await self._support_sample()
+        counters = await asyncio.to_thread(journal_context.sleep_counters)
+        end = read_suspend_time()
+        # The AC and battery reads can straddle a suspend. Keep the last complete pair.
+        if start is not None and end is not None and abs(end - start) > 0.001:
+            self._support_resume_pending = True
+            return None
+        if counters["ac"] is not sample["ac"]:
+            sample["ac"] = None
+        previous = getattr(self, "_support_last_sample", None)
+        current = {
+            **sample, "sampled_at_boot": time.monotonic() + (end or 0.0), "suspended": end,
+            "themes": getattr(self, "_support_active_themes", None), "counters": counters,
+        }
+        self._support_last_sample = current
+        if previous is not None:
+            interval = journal_context.sleep_interval(previous, current)
+            if interval:
+                diary.write("INFO", "state", "sleep_interval", **interval)
+        return sample
 
     def _journal_after_action(self) -> None:
         self._support_refresh_due = time.monotonic() + _SUPPORT_AFTER_ACTION_S
@@ -16993,12 +19224,12 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     next_context = time.monotonic() + _SUPPORT_CONTEXT_INTERVAL_S
                     context = await loop.run_in_executor(None, self._read_support_context)
                     self._support_context = context
+                    self._tdp_rival_plugins = journal_context.tdp_plugins(context["rivals"])
                     if journal_context.needs_snapshot(last_context, context, ("plugins", "services", "rivals")):
                         changes = journal_context.context_changes(last_context, context)
                         diary.write("INFO", "context", "snapshot", **context, **({"changes": changes} if changes else {}))
                         last_context = {"t": time.time(), **context}
                     sections = await self._support_section_states()
-                    self._support_active_themes = journal_context.active_themes(sections)
                     rescan_themes = True
                     if journal_context.needs_snapshot(last_sections, {}, (), now=time.time()):
                         diary.write("INFO", "sections", "snapshot", sections=sections)
@@ -17015,9 +19246,11 @@ class Plugin(AmbientRpc, HudV2Rpc):
                             last_sections = {"t": time.time(), "sections": {**last_sections["sections"], **changed}}
                 await self._journal_theme_folders(diary, theme_folders, rescan_themes)
                 rescan_themes = False
-                sample = await self._support_sample()
-                self._support_last_sample = {**sample, "sampled_at_monotonic": time.monotonic()}
-                reason = watcher.observe(sample, time.time())
+                sample = await self._journal_support_sample(diary)
+                if sample is not None and (signal := watcher.gpu_signal(sample)):
+                    diary.write("INFO", "state", signal, **sample)
+                    self._health_signal(signal)
+                reason = watcher.observe(sample, time.time()) if sample is not None else None
                 if reason is not None:
                     diary.write("INFO", "state", reason, **sample)
             except asyncio.CancelledError:
@@ -17054,6 +19287,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
     async def _support_pause(self) -> None:
         deadline = time.monotonic() + _SUPPORT_SAMPLE_INTERVAL_S
         while time.monotonic() < deadline:
+            if getattr(self, "_support_resume_pending", False):
+                self._support_resume_pending = False
+                return
             refresh_due = getattr(self, "_support_refresh_due", None)
             if refresh_due is not None and time.monotonic() >= refresh_due:
                 return
@@ -17115,20 +19351,24 @@ class Plugin(AmbientRpc, HudV2Rpc):
                     summary.update(value)
                 else:
                     summary[getter.removeprefix("_").removeprefix("get_")] = value
+            if section == "themes":
+                self._support_active_themes = journal_context.active_themes({"themes": summary})
             states[section] = journal_context.bounded(journal.compact_event(summary))
         return states
 
     def _journal_external_tdp_write(self, event: dict, previous: dict | None) -> None:
         diary = journal.active
-        if diary is None or event.get("status_reason") != "external_drift":
+        drift = ("external_drift", "surface_mismatch")
+        if diary is None or event.get("status_reason") not in drift:
             return
-        if previous is not None and previous.get("status_reason") == "external_drift":
+        if previous is not None and previous.get("status_reason") in drift:
             return
         context = getattr(self, "_support_context", None) or {}
         diary.write(
             "WARNING",
             "tdp",
             "external_write",
+            reason=event["status_reason"],
             requested=event.get("requested"),
             observation=journal.compact_event(event.get("observation")),
             game=self._current_appid,
@@ -17159,6 +19399,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._cancel_charge_limit_reconcile("shutdown")
         self._stop_charge_limit_full_once_monitor()
         self._shutting_down = True
+        self._stop_mute_key()
+        if task := getattr(self, "_controller_boot_task", None):
+            task.cancel()
         if not getattr(self, "_hud_shutdown", False):
             self._hud_shutdown = True
             self._hud_generation = int(getattr(self, "_hud_generation", 0)) + 1
@@ -17179,6 +19422,9 @@ class Plugin(AmbientRpc, HudV2Rpc):
         self._stop_night_loop()
         self._stop_ps5_console_loop()
         self._audio_shutdown = True
+        close_audio = getattr(getattr(self, "_audio", None), "close", None)
+        if callable(close_audio):
+            close_audio()
         audio_task = getattr(self, "_audio_task", None)
         self._audio_task = None
         if audio_task is not None:
@@ -17207,7 +19453,6 @@ class Plugin(AmbientRpc, HudV2Rpc):
         )
         desktop_power_released = self._restore_desktop_power_safe()
         self._restore_color_safe()
-        self._restore_audio_safe()
         decky.logger.info("Shutdown stage %s:peripheral-handoff-attempted", stage)
         decky.logger.info(
             "Shutdown stage %s:fan-handoff ok=%s",
@@ -17252,6 +19497,13 @@ class Plugin(AmbientRpc, HudV2Rpc):
             power_status,
         )
 
+        # Audio may wait for an activation in progress. Restore cooling and power first.
+        self._restore_audio_safe()
+
+        # HDR readback may stall when Gamescope is exiting. Restore cooling and power first.
+        if not preserve_recovery:
+            self._release_game_hdr()
+
     def _defer_shutdown_handoff(self, stage: str, remove_fan_conf: bool = False) -> bool:
         executor = getattr(self, "_apply_executor", None)
         if executor is None:
@@ -17292,7 +19544,19 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 ex.shutdown(wait=False)
             self._apply_executor = None
 
+    def _stop_mute_key(self) -> None:
+        if self._mute_key is not None:
+            self._mute_key.stop.set()
+            self._mute_key = None
+
     def _shutdown_controller_action_executor(self) -> None:
+        backend = getattr(self, "_controller_backend", None)
+        if isinstance(backend, controller_factory.DeckBackend):
+            closer = threading.Thread(target=backend.close, daemon=True)
+            closer.start()
+            closer.join(timeout=1.5)
+            if closer.is_alive():
+                decky.logger.warning("Deck shortcut shutdown still pending")
         executor = getattr(self, "_controller_action_executor", None)
         if executor is not None:
             try:
@@ -17310,38 +19574,65 @@ class Plugin(AmbientRpc, HudV2Rpc):
                 receipts_path=self._theme_receipts_path(),
             )
 
+        stuck = False
         try:
-            recovered = executor.submit(recover).result() if executor is not None else recover()
+            if executor is None:
+                recovered = recover()
+            else:
+                pending = executor.submit(recover)
+                wait_futures([pending], timeout=_THEME_SHUTDOWN_TIMEOUT_S)
+                # Still queued: the worker waits for the network, and the next start rolls back what is left.
+                stuck = pending.cancel()
+                recovered = [] if stuck else pending.result()
+                if stuck:
+                    decky.logger.warning("Theme worker still busy: pending rollback left for the next start")
             if recovered:
                 decky.logger.warning("Rolled back %s pending theme transaction(s)", len(recovered))
         except Exception as error:  # noqa: BLE001
             decky.logger.error("Pending theme rollback failed: %s", error)
         finally:
-            self._shutdown_theme_executor()
+            self._shutdown_theme_executor(wait=not stuck)
 
-    def _shutdown_theme_executor(self) -> None:
+    def _shutdown_theme_executor(self, wait: bool = True) -> None:
+        channels = getattr(self, "_theme_channel_executor", None)
+        if channels is not None:
+            channels.shutdown(wait=False, cancel_futures=True)
+            self._theme_channel_executor = None
         ex = getattr(self, "_theme_executor", None)
         if ex is not None:
-            ex.shutdown(wait=True)
+            ex.shutdown(wait=wait)
             self._theme_executor = None
 
-    async def _uninstall(self) -> None:
-        decky.logger.info("Shutdown stage uninstall:begin")
+    def _shutdown_hardware(self, stage: str) -> None:
+        """Decky can stop the event loop at the first suspension."""
+        # Ahead of anything that can block or fail: after an uninstall nobody else would wake a frozen game.
+        try:
+            if getattr(self, "_freezer", None) is not None:
+                self._freezer.shut()
+        except Exception as error:  # noqa: BLE001
+            decky.logger.warning("Game thaw failed (%s)", type(error).__name__)
         self._stop_pulse()
         self._prepare_shutdown()
-        await self._stop_pixel()
+        uninstall = stage == "uninstall"
         try:
             drained = self._drain_offloaded_sync(_SHUTDOWN_DRAIN_TIMEOUT_S)
             if drained:
-                decky.logger.info("Shutdown stage uninstall:drained")
-                self._perform_shutdown_handoff("uninstall")
-                fan_expose.remove_conf()
+                decky.logger.info("Shutdown stage %s:drained", stage)
+                self._perform_shutdown_handoff(stage)
+                if uninstall:
+                    fan_expose.remove_conf()
                 self._shutdown_apply_executor()
             else:
-                decky.logger.warning("Shutdown stage uninstall:drain-timeout")
-                self._handoff_after_drain_timeout("uninstall", remove_fan_conf=True)
+                decky.logger.warning("Shutdown stage %s:drain-timeout", stage)
+                self._handoff_after_drain_timeout(stage, remove_fan_conf=uninstall)
         finally:
+            self._shutdown_controller_action_executor()
             self._finish_theme_shutdown_sync()
+
+    async def _uninstall(self) -> None:
+        decky.logger.info("Shutdown stage uninstall:begin")
+        self._shutdown_hardware("uninstall")
+        await self._stop_pixel()
         await self._stop_steam_inventory_compat()
         decky.logger.info("Panel de Control uninstalled")
         self._stop_journal()
@@ -17353,10 +19644,11 @@ journal.trace_calls(
         "set_ui_active", "set_current_game", "set_ui_prefs", "kiosk_steam_result", "set_eco_screen",
         "get_accessories_state", "preview_accessory_scene", "list_accessory_drawings", "load_accessory_drawing",
         "get_theme_storage", "set_theme_storage", "force_close_game", "pause_theme_game", "resume_theme_game",
+        "hold_theme_games",
     }),
     automatic=frozenset({"load_theme_extension"}),
     hidden_arguments=frozenset({
-        "submit_report", "set_aside_theme_leftovers", "add_upscaler_mod", "prepare_early_theme_install",
+        "submit_report", "set_aside_theme_leftovers", "add_upscaler_mod", "set_upscaler_eclipse_mod", "prepare_early_theme_install",
         "commit_theme_install", "rollback_theme_install", "acknowledge_theme_install_rollback",
         "begin_theme_activation", "settle_theme_activation", "acknowledge_theme_activation",
         "save_accessory_drawing", "accessory_event",

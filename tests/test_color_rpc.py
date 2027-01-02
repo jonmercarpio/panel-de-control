@@ -5,11 +5,14 @@ touches live hardware, plus a fake gamescope color backend so no real X display 
 needed and we can assert what got applied.
 """
 import asyncio
+import copy
 import dataclasses
 import importlib
 import sys
 import threading
 import types
+
+import pytest
 
 
 class _FakeColorBackend:
@@ -349,9 +352,7 @@ def test_stale_game_color_mutations_cannot_change_an_inactive_profile(
         {"contrast": 40}, "game", "42", "42"
     ))
     asyncio.run(p.apply_color_preset("vivo", "game", "42", "42"))
-    asyncio.run(p.preview_color_preset("vivo", "game", "42", "42"))
     asyncio.run(p.apply_oled_look("game", "42", "42"))
-    asyncio.run(p.preview_oled_look("game", "42", "42"))
     asyncio.run(p.set_color_follow_global(False, "42", "42"))
 
     assert p._color.has_game("42") is False
@@ -390,43 +391,12 @@ def test_apply_oled_look_applies_a_vibrancy_boost(tmp_path, monkeypatch):
     assert color.applied[-1]["saturation"] == st["saturation"]
 
 
-def test_contextual_oled_look_is_previewed_before_persisting(tmp_path, monkeypatch):
-    p, _ = _make_plugin(tmp_path, monkeypatch)
-
-    st = asyncio.run(p.preview_oled_look("global", None, None))
-
-    assert st["preview"] is True and st["saturation"] > 100
-    restored, _ = _make_plugin(tmp_path, monkeypatch)
-    assert asyncio.run(restored.get_color_state())["saturation"] == 100
-
-
 def test_apply_color_preset_sets_full_look(tmp_path, monkeypatch):
     p, color = _make_plugin(tmp_path, monkeypatch)
     st = asyncio.run(p.apply_color_preset("cine"))
     assert st["active_preset"] == "cine"
     assert st["saturation"] != 100 and st["contrast"] != 0   # a full look, not just saturation
     assert color.applied[-1]["saturation"] == st["saturation"]
-
-
-def test_contextual_preset_is_previewed_before_persisting(tmp_path, monkeypatch):
-    p, _ = _make_plugin(tmp_path, monkeypatch)
-
-    st = asyncio.run(p.preview_color_preset("cine", "global", None, None))
-
-    assert st["preview"] is True and st["active_preset"] == "cine"
-    restored, _ = _make_plugin(tmp_path, monkeypatch)
-    assert asyncio.run(restored.get_color_state())["active_preset"] == "native"
-
-
-def test_discard_contextual_preset_restores_saved_color(tmp_path, monkeypatch):
-    p, color = _make_plugin(tmp_path, monkeypatch)
-    asyncio.run(p.set_saturation(120, "global", None))
-    asyncio.run(p.preview_color_preset("cine", "global", None, None))
-
-    st = asyncio.run(p.discard_calibration(None))
-
-    assert st["preview"] is False and st["saturation"] == 120
-    assert color.applied[-1]["saturation"] == 120
 
 
 def test_apply_native_preset_resets(tmp_path, monkeypatch):
@@ -507,6 +477,61 @@ def test_contextual_game_reset_only_changes_that_game_after_confirm(tmp_path, mo
     assert p._color.effective(None)["saturation"] == 120
 
 
+@pytest.mark.parametrize("change", [
+    lambda p: p.apply_color_preset("native"),
+    lambda p: p.set_calibration({"contrast": 40}, "global", None, None),
+    lambda p: p.reset_color(),
+])
+def test_a_calibration_can_still_be_undone_when_the_disk_fails(tmp_path, monkeypatch, change):
+    p, color = _make_plugin(tmp_path, monkeypatch)
+
+    def full(*args):
+        raise OSError("no space left")
+
+    async def run():
+        await p.preview_calibration({"contrast": 40}, "global", None, None)
+        with monkeypatch.context() as disk:
+            disk.setattr("scoped_store.atomic_json_save", full)
+            with pytest.raises(OSError):
+                await change(p)
+        failed = await p.get_color_state()
+        return failed, await p.discard_calibration(None)
+
+    failed, discarded = asyncio.run(run())
+    assert failed["preview"] is True and failed["revert_remaining"] > 0
+    assert discarded["contrast"] == 0
+    assert color.applied[-1]["contrast"] == 0
+
+
+def test_a_look_waits_for_the_hdr_profile_being_saved(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    import scoped_store
+    save = scoped_store.atomic_json_save
+    started, release = threading.Event(), threading.Event()
+
+    def slow(path, data):
+        content = copy.deepcopy(data)
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        save(path, content)
+
+    async def run():
+        await p.get_color_state()
+        monkeypatch.setattr(scoped_store, "atomic_json_save", slow)
+        hdr = asyncio.create_task(p.set_hdr({"enabled": True}))
+        while not started.is_set():
+            await asyncio.sleep(0)
+        look = asyncio.create_task(p.set_saturation(145, "global"))
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(hdr, look)
+
+    asyncio.run(run())
+    restored, _ = _make_plugin(tmp_path, monkeypatch)
+    assert asyncio.run(restored.get_color_state())["saturation"] == 145
+
+
 def test_night_mode_manual_overlay_applies_but_does_not_leak(tmp_path, monkeypatch):
     p, color = _make_plugin(tmp_path, monkeypatch)
     asyncio.run(p.set_calibration({"temperature": 10}))     # the user's own temperature
@@ -531,6 +556,176 @@ def test_night_state_persists(tmp_path, monkeypatch):
     p2, _ = _make_plugin(tmp_path, monkeypatch)
     st = asyncio.run(p2.get_night_state())
     assert st["schedule_enabled"] is True and st["start"] == 1320 and st["warmth"] == 30
+
+
+def test_pragmata_exit_releases_only_hdr_enabled_by_panel(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    p._color.set_hdr("global", False)
+    p._color.set_hdr("game", True, appid="ns:pragmata")
+    output = {"hdr": False}
+
+    def run(args):
+        if args[0] == "hdr_enabled":
+            output["hdr"] = args[1] == "1"
+        return 0, ""
+
+    monkeypatch.setattr(p._hdr_backend, "_run", run)
+    monkeypatch.setattr(p._hdr_backend, "feedback", lambda: (192615, output["hdr"]))
+    for initial in (False, True):
+        output["hdr"] = initial
+        asyncio.run(p.set_current_game("ns:pragmata"))
+        assert output["hdr"]
+        asyncio.run(p.set_current_game(None))
+        assert output["hdr"] is initial
+
+
+def test_exit_rechecks_gamescope_after_transient_loss(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    p._color.set_hdr("global", False)
+    writes = []
+
+    def run(args):
+        writes.append(args)
+        if fail_write and args == ["hdr_enabled", "0"] and writes.count(args) == 1:
+            return 1, ""
+        return 0, ""
+
+    monkeypatch.setattr(p._hdr_backend, "_run", run)
+    monkeypatch.setattr(p, "_offload", lambda fn, done=None: (fn(), done and done()))
+
+    async def exit_game():
+        pending = []
+        monkeypatch.setattr(asyncio.get_running_loop(), "call_later", lambda delay, fn: pending.append(fn))
+        p._reapply_hdr()
+        assert writes.count(["hdr_enabled", "0"]) == int(fail_write)
+        pending.pop()()
+        assert not pending
+
+    for pid, fail_write in ((192615, False), (456, False), (192615, True), (456, True)):
+        writes.clear()
+        before = (192615, True) if fail_write else None
+        samples = iter([(192615, False), (192615, True), before, (pid, True), (pid, False)])
+        monkeypatch.setattr(p._hdr_backend, "feedback", lambda: next(samples))
+        assert p._hdr_backend.reconcile(True, temporary=True)
+        asyncio.run(exit_game())
+        assert writes.count(["hdr_enabled", "0"]) == int(fail_write) + int(pid == 192615)
+
+
+def test_saved_hdr_profile_waits_for_gamescope_without_writing_blindly(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    game = "ns:pragmata"
+    p._color.set_hdr("game", True, appid=game)
+    p._set_current_appid(game)
+    samples = iter([None, (192615, False), (192615, True)])
+    writes = []
+    monkeypatch.setattr(p._hdr_backend, "feedback", lambda: next(samples))
+    monkeypatch.setattr(p._hdr_backend, "_run", lambda args: (writes.append(args) or 0, ""))
+    monkeypatch.setattr(p, "_offload", lambda fn, done=None: (fn(), done and done()))
+
+    async def launch():
+        pending = []
+        monkeypatch.setattr(asyncio.get_running_loop(), "call_later", lambda delay, fn: pending.append(fn))
+        p._reapply_hdr()
+        assert not writes
+        pending.pop()()
+        assert not pending
+
+    asyncio.run(launch())
+    assert ["hdr_enabled", "1"] in writes
+
+
+def test_missing_gamescope_baseline_keeps_game_hdr_off(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    asyncio.run(p.set_current_game("ns:pragmata"))
+    monkeypatch.setattr(p._hdr_backend, "feedback", lambda: None)
+    state = asyncio.run(p.set_hdr({"enabled": True}, "game", "ns:pragmata"))
+    assert not state["enabled"]
+    assert not p._color.hdr("ns:pragmata")
+
+
+def test_switching_to_global_during_hdr_confirmation_wins(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    game = "ns:pragmata"
+    started, release = threading.Event(), threading.Event()
+    output = []
+
+    def run(args):
+        if args[0] == "hdr_enabled":
+            output.append(args[1])
+            if args[1] == "1":
+                started.set()
+                assert release.wait(timeout=2)
+        return 0, ""
+
+    monkeypatch.setattr(p._hdr_backend, "_run", run)
+    monkeypatch.setattr(p._hdr_backend, "feedback", lambda: (192615, output[-1:] == ["1"]))
+
+    async def exercise():
+        await p.set_current_game(game)
+        await p.set_color_follow_global(False, game)
+        enable = asyncio.create_task(p.set_hdr({"enabled": True}, "game", game))
+        assert await asyncio.to_thread(started.wait, 1)
+        switch = asyncio.create_task(p.set_color_follow_global(True, game))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(enable, switch)
+        await p._drain_offloaded()
+
+    asyncio.run(exercise())
+    assert p._color.is_following_global(game)
+    assert output == ["1", "0"]
+
+
+def test_failed_game_toggle_retries_an_unconfirmed_cancellation(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    game = "ns:pragmata"
+    p._set_current_appid(game)
+    samples = iter([(123, False), *([None] * 6), (123, True), (123, False)])
+    writes = []
+    monkeypatch.setattr(p._hdr_backend, "feedback", lambda: next(samples))
+    monkeypatch.setattr(p._hdr_backend, "_run", lambda args: (writes.append(args) or 0, ""))
+    monkeypatch.setattr("display.hdr.time.sleep", lambda _: None)
+
+    async def exercise():
+        pending = []
+        loop = asyncio.get_running_loop()
+        later = loop.call_later
+        monkeypatch.setattr(loop, "call_later", lambda delay, fn, *args, **kw:
+                            pending.append(fn) if delay == 2 else later(delay, fn, *args, **kw))
+        state = await p.set_hdr({"enabled": True}, "game", game)
+        assert not state["enabled"]
+        assert len(pending) == 1
+        pending.pop()()
+        await p._drain_offloaded()
+
+    asyncio.run(exercise())
+    assert [args[1] for args in writes if args[0] == "hdr_enabled"] == ["1", "0"]
+
+
+def test_failed_game_toggle_cancels_late_hdr_output(tmp_path, monkeypatch):
+    p, _ = _make_plugin(tmp_path, monkeypatch)
+    p._init()
+    p._device = dataclasses.replace(p._device, hdr=True)
+    asyncio.run(p.set_current_game("ns:pragmata"))
+    samples = iter([(123, False), *([None] * 5), (123, True), (123, False)])
+    writes = []
+    monkeypatch.setattr(p._hdr_backend, "feedback", lambda: next(samples))
+    monkeypatch.setattr(p._hdr_backend, "_run", lambda args: (writes.append(args) or 0, ""))
+    state = asyncio.run(p.set_hdr({"enabled": True}, "game", "ns:pragmata"))
+    assert not state["enabled"]
+    assert [args[1] for args in writes if args[0] == "hdr_enabled"] == ["1", "0"]
 
 
 def test_hdr_state_shape_and_gating(tmp_path, monkeypatch):

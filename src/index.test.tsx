@@ -3,6 +3,10 @@ import { ReactNode } from "react";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const themeHost = vi.hoisted(() => ({
+  start: vi.fn<(options: { getSteamDocument(): Document | null }) => () => void>(() => () => {}),
+  findSP: vi.fn<() => Window | undefined>(),
+}));
 const configuredThemeInstallHost = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
 }));
@@ -49,12 +53,15 @@ vi.mock("./themes/qamCoverWatch", () => ({ watchQamCover: vi.fn(() => () => {}) 
 vi.mock("./components/ThemeHealth", () => ({ openThemeHealthModal: vi.fn() }));
 vi.mock("./api", () => ({
   getUpscalersJob: vi.fn(async () => null),
+  getLsfgStatus: vi.fn(async () => null),
+  getMakoStatus: vi.fn(async () => null),
   getUpscalersOverview: vi.fn(async () => ({ installs: {}, job: null })),
   getDuoArtwork: vi.fn(async () => ({})),
   getThemeArtwork: vi.fn(async () => ({})),
   setThemeArtwork: vi.fn(async () => ({ ok: true })),
   pauseThemeGame: vi.fn(async () => false),
   resumeThemeGame: vi.fn(async () => {}),
+  holdThemeGames: vi.fn(async () => null),
   getThemeHltb: vi.fn(async () => ({ result: "not_found" })),
   getThemeProtonDb: vi.fn(async () => ({ result: "not_found" })),
   setDuoArtwork: vi.fn(async () => ({ ok: true })),
@@ -64,6 +71,15 @@ vi.mock("./api", () => ({
   recordSteamClassBridge: vi.fn(async () => true),
   checkThemeEarly: vi.fn(),
   earlyThemeArchiveFolder: vi.fn(),
+  prepareChannelThemeInstall: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  checkThemeChannels: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  reviewThemeAccess: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  setThemeChannel: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  getConnectAccess: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  startConnectLink: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  checkConnectLink: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  cancelConnectLink: vi.fn(async () => ({ ok: false, code: "unavailable" })),
+  unlinkConnect: vi.fn(async () => ({ ok: false, code: "unavailable" })),
   prepareEarlyThemeInstall: vi.fn(),
   getUiPrefs: prefs.get,
   setUiPrefs: prefs.set,
@@ -71,6 +87,9 @@ vi.mock("./api", () => ({
   acknowledgeThemeInstallRollback: vi.fn(),
   recordThemeFailure: vi.fn(),
   recordUiEvent: vi.fn(async () => true),
+  productAnalyticsEnabled: vi.fn(async () => false),
+  freezeLostCopies: vi.fn(async () => ({})),
+  recordProductEvents: vi.fn(),
   beginThemeActivation: vi.fn(),
   checkThemeReleases: vi.fn(),
   commitThemeInstall: vi.fn(),
@@ -96,6 +115,7 @@ vi.mock("./api", () => ({
 }));
 vi.mock("@decky/ui", () => ({
   ErrorBoundary: ({ children }: { children: ReactNode }) => <>{children}</>,
+  findSP: themeHost.findSP,
   staticClasses: { Title: "title" },
 }));
 vi.mock("react-icons/lu", () => ({ LuSlidersVertical: () => null }));
@@ -115,6 +135,7 @@ vi.mock("./tdp/gameWatcher", () => ({ startGameWatcher: persistentServices.start
 vi.mock("./accessories/gameArt", () => ({ startAccessoryArtWatcher: () => () => undefined }));
 vi.mock("./accessories/steamEvents", () => ({ startAccessorySteamEvents: () => () => undefined }));
 vi.mock("./accessories/editorRoute", () => ({ closeAccessoryEditor: () => undefined }));
+vi.mock("./steam/tdpSync", () => ({ startSteamTdpSync: () => () => {} }));
 vi.mock("./system/ecoAmbient", () => ({ startEcoAmbient: () => () => {} }));
 vi.mock("./system/valueToast", () => ({
   refreshValueToast: vi.fn(),
@@ -143,7 +164,7 @@ vi.mock("./themes/panelThemeActivationJournal", () => ({
 }));
 vi.mock("./themes/remotePublicationClient", () => ({ configureThemeEarlyCheckHost: () => () => {}, configureThemePublicationCheckHost: () => () => {} }));
 vi.mock("./themes/themeExtensionClient", () => ({ configureThemeExtensionRpcHost: () => () => {} }));
-vi.mock("./themes/runtime/start", () => ({ startThemesRuntime: () => () => {} }));
+vi.mock("./themes/runtime/start", () => ({ startThemesRuntime: themeHost.start }));
 vi.mock("./themes/themesClient", () => ({
   configureEarlyArchivePicker: () => () => {},
   configureThemeFailureReporter: () => () => undefined,
@@ -185,6 +206,24 @@ describe("QAM plugin surfaces", () => {
     Object.values(persistentServices).forEach((mock) => mock.mockClear());
   });
 
+  it("keeps the main theme document while Steam Input owns navigation and releases a closed window", async () => {
+    const browser = { document, closed: false };
+    vi.stubGlobal("SteamUIStore", { WindowStore: { GamepadUIMainWindowInstance: { BrowserWindow: browser } } });
+    try {
+      themeHost.findSP.mockReturnValue(window);
+      await createPlugin();
+      const { getSteamDocument } = themeHost.start.mock.lastCall![0];
+      expect(getSteamDocument()).toBe(document);
+      themeHost.findSP.mockReturnValue(undefined);
+      expect(getSteamDocument()).toBe(document);
+      browser.closed = true;
+      expect(getSteamDocument()).toBeNull();
+    } finally {
+      themeHost.findSP.mockReset();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps game and menu activity services alive outside the panel lifecycle", async () => {
     const plugin = await createPlugin();
     plugins.pop();
@@ -217,6 +256,20 @@ describe("QAM plugin surfaces", () => {
 
     plugin.onDismount();
     expect(qamRuntime.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("composes the QAM from the cached layout before preferences hydrate", async () => {
+    window.localStorage.setItem("pdc:qamLayout", JSON.stringify({ order: [], hiddenNative: [], pinnedViews: [], ownedIds: {} }));
+    let finishHydration: (() => void) | undefined;
+    prefs.get.mockReturnValueOnce(new Promise<Record<string, string>>((resolve) => {
+      finishHydration = () => resolve({});
+    }));
+    await createPlugin();
+
+    expect(qamRuntime.start).toHaveBeenCalledOnce();
+    finishHydration?.();
+    await waitFor(() => expect(qamRuntime.refresh).toHaveBeenCalled());
+    expect(qamRuntime.start).toHaveBeenCalledOnce();
   });
 
   it("preserves durable QAM layout when initial hydration fails and autonomously recovers", async () => {

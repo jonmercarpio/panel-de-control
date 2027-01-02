@@ -3,7 +3,7 @@
 La versión de Windows es experimental. Ofrece un widget x64 para Xbox Game Bar,
 un proceso auxiliar empaquetado y un servicio opcional. Incluye telemetría,
 ajuste verificado del brillo y del volumen, y un primer control experimental de
-potencia limitado a la ROG Xbox Ally X.
+potencia limitado a la ROG Xbox Ally X y la X20.
 
 ## Alcance inicial
 
@@ -12,10 +12,20 @@ potencia limitado a la ROG Xbox Ally X.
 - Interfaz en español, inglés, alemán, italiano y portugués de Brasil, según el
   idioma de Windows. Si no hay traducción, se muestra en inglés.
 - Batería y estado de alimentación mediante la API de energía de Windows.
-- Carga y temperatura de CPU/GPU cuando LibreHardwareMonitor publica un sensor
-  compatible con un valor posible. Las temperaturas necesitan el driver PawnIO
-  y permisos de administrador; sin ellos se indica qué falta en vez de mostrar
-  un número.
+- Carga, temperatura y potencia según los sensores disponibles.
+  El instalador incluye PawnIO para que el servicio pueda leer el procesador.
+  La RAM en uso procede de Windows y la VRAM dedicada del adaptador que
+  expone LibreHardwareMonitor.
+- El servicio obtiene el tiempo entre presentaciones DXGI del proceso de juego
+  mediante ETW mientras el HUD está suscrito. No cuenta fotogramas mostrados
+  por el monitor. Los sensores se actualizan por separado una vez por segundo.
+- En HUD se puede activar la superposición, configurar un atajo y editar diseños.
+  La ventana comparte las plantillas y el editor React de Linux. Se muestra sobre
+  el juego de Steam en primer plano o en juegos a pantalla completa sin bordes
+  reconocidos por Windows. Se oculta en pantalla completa exclusiva. No todos
+  los motores presentan por DXGI. En equipos híbridos el HUD elige la GPU con
+  mayor carga medida. El instalador prepara WebView2 si falta en el equipo.
+  Los diseños se guardan en la carpeta de juegos guardados del usuario.
 - Servicio opcional `PanelDeControlService`, que corre con permisos de sistema,
   da la temperatura de CPU al widget y es el único proceso autorizado para
   tocar los registros de potencia ASUS. Si no está en marcha, el widget lo dice
@@ -38,7 +48,7 @@ potencia limitado a la ROG Xbox Ally X.
 - Canal de brillo independiente con timeout acotado, para que WMI no bloquee
   telemetría ni audio.
 - Tarjeta de potencia con arco, pasos de 1 W y presets del catálogo para el
-  perfil exacto `rog_xbox_ally_x`. La escritura está desactivada al iniciar y
+  perfil `rog_xbox_ally_x` o `rog_xbox_ally_x20`. La escritura está desactivada al iniciar y
   requiere activar un opt-in experimental en cada ejecución del servicio.
 
 Cada operación abre el endpoint de reproducción predeterminado actual
@@ -177,6 +187,24 @@ cuenta de administrador), y
 El paquete de la CI no está firmado, así que se registra desde su contenido
 descomprimido, como hace Visual Studio. Registrar de nuevo borra la
 instalación anterior del widget.
+
+## Analítica opcional
+
+Las versiones oficiales incluyen el token público de proyecto y activan por defecto
+**Ajustes → Analíticas de uso**. Desactivarlo cancela el envío, descarta la cola y
+guarda la elección en `%LOCALAPPDATA%\PanelDeControl\analytics-disabled`.
+En desarrollo se requiere `PDC_POSTHOG_PROJECT_TOKEN`. Usa `PDC_ANALYTICS_TEST=1`
+para separar las pruebas de producción. `PDC_ANALYTICS_OPT_IN=0` fuerza el apagado.
+
+Reutiliza las respuestas de Temas para registrar el resultado de operaciones,
+los temas oficiales instalados y habilitados y la sección visible al abrir o
+recuperar el primer plano de Game Bar. No cuenta cada cambio de pestaña.
+Solo admite los identificadores de `shared/contracts/analytics/v1.json`.
+Los envíos se agrupan en memoria y pueden perderse al cerrar, sin conexión o con la cola llena.
+El identificador aleatorio se guarda en `%LOCALAPPDATA%\PanelDeControl\analytics-id`.
+El perfil de PostHog muestra el modelo del catálogo cuando está disponible, un código corto,
+la referencia de soporte, el entorno, la versión y los temas oficiales instalados y activos.
+Los reportes incluyen `environment.support_ref` cuando su hash ya está disponible.
 
 ## Validación física pendiente
 
