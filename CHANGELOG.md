@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.124.1](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.124.0...panel-de-control-v0.124.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **changelog:** restore translated 0.124.0 release notes ([d9e2be5](https://github.com/jonmercarpio/panel-de-control/commit/d9e2be543c4fce6aa64071d3194b08c9c9cae3db))
+
 ## [0.124.0](https://github.com/jonmercarpio/panel-de-control/compare/panel-de-control-v0.123.0...panel-de-control-v0.124.0) (2027-01-02)
 
 ### Español
