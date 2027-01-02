@@ -132,6 +132,7 @@ class ProfileStore(ScopedProfileStore):
             "auto_initial_tdp": pl1,
             "auto_min_tdp": None,
             "auto_max_tdp": None,
+            "auto_steam_fps_cap": False,
         }
 
     def _clean_global(self, raw):
@@ -150,6 +151,7 @@ class ProfileStore(ScopedProfileStore):
             base["auto_min_tdp"], base["auto_max_tdp"] = _auto_range(
                 raw.get("auto_min_tdp"), raw.get("auto_max_tdp")
             )
+            base["auto_steam_fps_cap"] = raw.get("auto_steam_fps_cap") is True
             gpu_level = _gpu_level(raw.get("gpu_level"))
             if gpu_level is not None:
                 base["gpu_level"] = gpu_level
@@ -254,6 +256,7 @@ class ProfileStore(ScopedProfileStore):
             ),
             "min_tdp": prof.get("auto_min_tdp"),
             "max_tdp": prof.get("auto_max_tdp"),
+            "steam_fps_cap": prof.get("auto_steam_fps_cap") is True,
         }
 
     def set_auto_tdp(self, scope, enabled, appid=None):
@@ -263,6 +266,7 @@ class ProfileStore(ScopedProfileStore):
     def set_auto_config(
         self, scope, target_fps, initial_tdp, appid=None,
         min_tdp=AUTO_RANGE_UNSET, max_tdp=AUTO_RANGE_UNSET,
+        steam_fps_cap=AUTO_RANGE_UNSET,
     ):
         prof = self._target(scope, appid)
         prof["auto_target_fps"] = _auto_target_fps(target_fps)
@@ -274,6 +278,8 @@ class ProfileStore(ScopedProfileStore):
             prof.get("auto_min_tdp") if min_tdp is AUTO_RANGE_UNSET else min_tdp,
             prof.get("auto_max_tdp") if max_tdp is AUTO_RANGE_UNSET else max_tdp,
         )
+        if steam_fps_cap is not AUTO_RANGE_UNSET:
+            prof["auto_steam_fps_cap"] = bool(steam_fps_cap)
         self._save()
 
     def gpu_level(self, appid):

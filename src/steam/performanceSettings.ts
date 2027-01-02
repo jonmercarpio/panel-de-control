@@ -56,6 +56,12 @@ const FILTERS: Record<number, string> = { 1: "linear", 2: "nearest", 3: "sharp",
 const COMBINED_FILTERS: Record<number, string> = { 4: "linear", 2: "nearest", 3: "integer", 1: "fsr", 5: "nis" };
 const SCALERS: Record<number, string> = { 1: "auto", 2: "integer", 3: "fit", 4: "fill", 5: "stretch" };
 
+export function steamFpsCapValue(options: number[], target: number): number | null {
+  if (!numeric(target) || target <= 0) return null;
+  const values = options.filter((value) => Number.isInteger(value) && value > 0).sort((a, b) => a - b);
+  return values.find((value) => value >= target) ?? null;
+}
+
 export function steamRefreshRateForFps(fps: number, rates: number[]): number | undefined {
   if (!numeric(fps) || fps <= 0 || !rates.length) return undefined;
   for (let multiplier = Math.min(Math.ceil(Math.max(...rates) / fps), 100); multiplier > 0; multiplier--) {

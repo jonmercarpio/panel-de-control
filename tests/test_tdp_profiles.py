@@ -243,6 +243,7 @@ def test_auto_config_defaults_to_profile_tdp(tmp_path):
         "initial_tdp": 15,
         "min_tdp": None,
         "max_tdp": None,
+        "steam_fps_cap": False,
     }
 
 
@@ -260,6 +261,7 @@ def test_auto_config_persists_complete_values_per_scope(tmp_path):
         "initial_tdp": 18,
         "min_tdp": None,
         "max_tdp": None,
+        "steam_fps_cap": False,
     }
     assert s2.auto_config("42") == {
         "enabled": True,
@@ -267,7 +269,21 @@ def test_auto_config_persists_complete_values_per_scope(tmp_path):
         "initial_tdp": 22,
         "min_tdp": None,
         "max_tdp": None,
+        "steam_fps_cap": False,
     }
+
+
+def test_steam_fps_cap_persists_per_scope(tmp_path):
+    path = str(tmp_path / "p.json")
+    s = ProfileStore(path, default_watts=15)
+    s.set_auto_config("global", target_fps=60, initial_tdp=18, steam_fps_cap=True)
+    s.set_auto_config("game", target_fps=60, initial_tdp=18, appid="42", steam_fps_cap=False)
+
+    loaded = ProfileStore(path, default_watts=15)
+    assert loaded.auto_config(None)["steam_fps_cap"] is True
+    assert loaded.auto_config("42")["steam_fps_cap"] is False
+    loaded.set_auto_config("global", target_fps=50, initial_tdp=18)
+    assert loaded.auto_config(None)["steam_fps_cap"] is True
 
 
 def test_editing_auto_config_activates_game_profile_without_changing_global(tmp_path):
@@ -280,6 +296,7 @@ def test_editing_auto_config_activates_game_profile_without_changing_global(tmp_
         "initial_tdp": 19,
         "min_tdp": None,
         "max_tdp": None,
+        "steam_fps_cap": False,
     }
     s.set_auto_config("game", target_fps=72, initial_tdp=16, appid="42")
 

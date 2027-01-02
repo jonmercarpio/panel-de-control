@@ -1,8 +1,8 @@
-import { getGamePowerOwner } from "../api";
+import { getGamePowerOwner, updateGameSteamSetting, type GamePowerOwnerState } from "../api";
 import { readRunningGame } from "../tdp/runningGame";
 import { createPerformanceSettingsDeps } from "./performanceSettingsRuntime";
-import { readPerformanceSettings, writePerformanceSetting } from "./performanceSettings";
-import { readSteamPerformanceProfile, resolveSteamPerformanceStore } from "./performanceRuntime";
+import { readPerformanceSettings, steamFpsCapValue, writePerformanceSetting } from "./performanceSettings";
+import { readSteamPerformanceProfile, resolveSteamPerformanceStore, syncSteamPerformanceProfile } from "./performanceRuntime";
 import { recordSteamPerformanceDiagnostic } from "./performanceDiagnostics";
 
 let transaction: Promise<unknown> = Promise.resolve();
@@ -90,6 +90,94 @@ export async function reapplySteamPowerSettings(stableAppid: string, liveAppid: 
   catch { recordSteamPerformanceDiagnostic("control", { status: "steam_power_reapply_failed" }); return false; }
 }
 
+interface AutoFpsCapResult {
+  state: GamePowerOwnerState;
+  written: Set<string>;
+  profileRequested: boolean;
+}
+
+async function rememberAutoSteamSetting(
+  game: { appid: string; liveAppid: number },
+  state: GamePowerOwnerState,
+  id: string,
+  value: number | boolean,
+): Promise<GamePowerOwnerState> {
+  if (state.supported !== true || state.explicit_owner !== "pdc" || state.context_appid !== game.appid) return state;
+  if (state.steam_settings?.[id] === value) return state;
+  try {
+    const updated = await updateGameSteamSetting(game.appid, state.revision, id, value);
+    if (updated.ok) return updated;
+    recordSteamPerformanceDiagnostic("control", { status: "auto_fps_snapshot_failed", control_id: id });
+  } catch {
+    recordSteamPerformanceDiagnostic("control", { status: "auto_fps_snapshot_failed", control_id: id });
+  }
+  return state;
+}
+
+async function applyAutoFpsCap(
+  requirements: ReturnType<typeof createPerformanceSettingsDeps>,
+  game: { appid: string; liveAppid: number },
+  state: GamePowerOwnerState,
+  sameContext: () => boolean,
+): Promise<AutoFpsCapResult> {
+  const written = new Set<string>();
+  const cap = state.auto_fps_cap;
+  if (!cap?.enabled || cap.target_fps === null) return { state, written, profileRequested: false };
+  if (state.supported === true && state.explicit_owner !== "pdc") {
+    return { state, written, profileRequested: false };
+  }
+  const profile = readSteamPerformanceProfile(game.liveAppid);
+  if (profile === "unknown") return { state, written, profileRequested: false };
+  if (profile === "global") {
+    syncSteamPerformanceProfile("game", game.liveAppid);
+    recordSteamPerformanceDiagnostic("control", { status: "auto_fps_profile_requested" });
+    return { state, written, profileRequested: true };
+  }
+  if (profile !== "game") return { state, written, profileRequested: false };
+  const context = { scope: "game" as const, runningGameId: game.liveAppid };
+  let next = state;
+  let controls = readPerformanceSettings(requirements);
+  const disable = controls.find((control) => control.id === "disableFrameLimit");
+  if (disable?.kind === "toggle" && disable.value === true) {
+    if (!sameContext()) return { state: next, written, profileRequested: false };
+    const result = await writePerformanceSetting(requirements, context, "disableFrameLimit", false);
+    if (result.status === "request_sent" || result.status === "unchanged") {
+      written.add("disableFrameLimit");
+      next = await rememberAutoSteamSetting(game, next, "disableFrameLimit", false);
+      recordSteamPerformanceDiagnostic("control", { status: `auto_fps_${result.status}`, control_id: "disableFrameLimit" });
+      controls = readPerformanceSettings(requirements);
+    } else {
+      recordSteamPerformanceDiagnostic("control", { status: "auto_fps_write_failed", control_id: "disableFrameLimit" });
+    }
+  }
+  const frameRate = controls.find((control) => control.id === "appFrameRate" || control.id === "legacyFrameRate");
+  if (!frameRate || frameRate.kind !== "options") {
+    recordSteamPerformanceDiagnostic("control", { status: "auto_fps_unavailable" });
+    return { state: next, written, profileRequested: false };
+  }
+  const target = steamFpsCapValue(frameRate.options.map((option) => option.value), cap.target_fps);
+  if (target === null) {
+    recordSteamPerformanceDiagnostic("control", { status: "auto_fps_no_option", target_fps: cap.target_fps });
+    return { state: next, written, profileRequested: false };
+  }
+  if (!sameContext()) return { state: next, written, profileRequested: false };
+  if (frameRate.value !== target) {
+    const result = await writePerformanceSetting(requirements, context, frameRate.id, target);
+    if (result.status === "request_sent" || result.status === "unchanged") {
+      written.add(frameRate.id);
+      next = await rememberAutoSteamSetting(game, next, frameRate.id, target);
+      recordSteamPerformanceDiagnostic("control", {
+        status: `auto_fps_${result.status}`, control_id: frameRate.id, target_fps: cap.target_fps, value: target,
+      });
+    } else {
+      recordSteamPerformanceDiagnostic("control", { status: "auto_fps_write_failed", control_id: frameRate.id });
+    }
+  } else {
+    next = await rememberAutoSteamSetting(game, next, frameRate.id, target);
+  }
+  return { state: next, written, profileRequested: false };
+}
+
 export function startSteamPerformanceOwnership(): () => void {
   let alive = true;
   let pending = false;
@@ -107,27 +195,32 @@ export function startSteamPerformanceOwnership(): () => void {
       };
       const state = await getGamePowerOwner();
       if (!sameContext() || state.context_appid !== game.appid || state.reset_pending) return;
-      const ownerKey = `${game.appid}:${game.liveAppid}:${state.owner}`;
-      if (state.owner === "steam") {
+      const capped = await applyAutoFpsCap(deps, game, state, sameContext);
+      if (!sameContext()) return;
+      const effectiveState = capped.state;
+      const ownerKey = `${game.appid}:${game.liveAppid}:${effectiveState.owner}`;
+      if (effectiveState.owner === "steam") {
         if (enteredOwner !== ownerKey && await reapplyPowerSettings(game.appid, game.liveAppid, () => alive)) enteredOwner = ownerKey;
         return;
       }
       enteredOwner = ownerKey;
-      if (state.explicit_owner !== "pdc"
-        || state.supported !== true) return;
+      if (effectiveState.explicit_owner !== "pdc"
+        || effectiveState.supported !== true) return;
       const profile = readSteamPerformanceProfile(game.liveAppid);
       if (profile === "unknown") return;
       if (profile === "global") {
-        const store = resolveSteamPerformanceStore();
-        if (typeof store?.SetGameSpecificProfileEnabled !== "function") return;
-        store.SetGameSpecificProfileEnabled(true);
-        recordSteamPerformanceDiagnostic("control", { status: "profile_reapply_requested" });
+        if (!capped.profileRequested) {
+          const store = resolveSteamPerformanceStore();
+          if (typeof store?.SetGameSpecificProfileEnabled !== "function") return;
+          store.SetGameSpecificProfileEnabled(true);
+          recordSteamPerformanceDiagnostic("control", { status: "profile_reapply_requested" });
+        }
         return;
       }
       for (const control of readPerformanceSettings(deps)) {
         if (!sameContext()) return;
-        if (control.kind === "action") continue;
-        const expected = state.steam_settings?.[control.id];
+        if (control.kind === "action" || capped.written.has(control.id)) continue;
+        const expected = effectiveState.steam_settings?.[control.id];
         if (expected === undefined || expected === control.value) continue;
         const result = await writePerformanceSetting(deps, { scope: "game", runningGameId: game.liveAppid }, control.id, expected);
         recordSteamPerformanceDiagnostic("control", { status: `reconcile_${result.status}`, control_id: control.id });

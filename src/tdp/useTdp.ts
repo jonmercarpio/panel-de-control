@@ -50,6 +50,7 @@ export interface TdpControl {
   onAutoInitialTdp: (watts: number) => void;
   onAutoMinTdp: (watts: number) => void;
   onAutoMaxTdp: (watts: number) => void;
+  onAutoSteamFpsCap: (enabled: boolean) => void;
   onFirmwareMode: (mode: string) => void;
   onLowBatteryHold: (enabled: boolean) => void;
   onApplySuggestion: (w: number) => void;
@@ -373,6 +374,7 @@ export function useTdp(): TdpControl {
     initial_tdp?: number;
     min_tdp?: number;
     max_tdp?: number;
+    steam_fps_cap?: boolean;
   }) => {
     const { target, sc, context } = resolveTarget();
     const selected = sc === "global" ? tdp?.global_auto_config : tdp?.auto_config;
@@ -413,6 +415,7 @@ export function useTdp(): TdpControl {
         context,
         config.min_tdp,
         config.max_tdp,
+        config.steam_fps_cap,
       ).then((updated) => {
         if (autoDrafts.current[sc] !== draft) return;
         const field = sc === "global" ? "global_auto_config" : "auto_config";
@@ -448,6 +451,10 @@ export function useTdp(): TdpControl {
   );
   const onAutoMaxTdp = useCallback(
     (watts: number) => onAutoConfig({ max_tdp: watts }),
+    [onAutoConfig],
+  );
+  const onAutoSteamFpsCap = useCallback(
+    (enabled: boolean) => onAutoConfig({ steam_fps_cap: enabled }),
     [onAutoConfig],
   );
 
@@ -509,6 +516,7 @@ export function useTdp(): TdpControl {
     onAutoInitialTdp: guard(onAutoInitialTdp),
     onAutoMinTdp: guard(onAutoMinTdp),
     onAutoMaxTdp: guard(onAutoMaxTdp),
+    onAutoSteamFpsCap: guard(onAutoSteamFpsCap),
     onFirmwareMode,
     onLowBatteryHold,
     onApplySuggestion: guard(onApplySuggestion),

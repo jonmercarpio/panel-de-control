@@ -28,8 +28,8 @@ const TDP_STATE = {
   global_requested_levels: { pl1: 15, pl2: 15, pl3: 15 },
   boost_mode: "estable",
   global_boost_mode: "estable",
-  auto_config: { enabled: false, target_fps: 40, initial_tdp: 15, min_tdp: null, max_tdp: null },
-  global_auto_config: { enabled: false, target_fps: 40, initial_tdp: 15, min_tdp: null, max_tdp: null },
+  auto_config: { enabled: false, target_fps: 40, initial_tdp: 15, min_tdp: null, max_tdp: null, steam_fps_cap: false },
+  global_auto_config: { enabled: false, target_fps: 40, initial_tdp: 15, min_tdp: null, max_tdp: null, steam_fps_cap: false },
   seen_autotdp_notice: true,
 };
 
@@ -335,6 +335,7 @@ describe("useTdp game context", () => {
       initial_tdp: 15,
       min_tdp: null,
       max_tdp: null,
+      steam_fps_cap: false,
     });
     await act(async () => vi.advanceTimersByTimeAsync(200));
 
@@ -346,6 +347,27 @@ describe("useTdp game context", () => {
       "100",
       null,
       null,
+      false,
+    );
+  });
+
+  it("updates the Steam FPS cap option optimistically and persists it", async () => {
+    const { result } = renderHook(() => useTdp());
+    await settle();
+
+    act(() => result.current.onAutoSteamFpsCap(true));
+    expect(result.current.tdp?.global_auto_config.steam_fps_cap).toBe(true);
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledWith(
+      40,
+      15,
+      "global",
+      null,
+      "100",
+      null,
+      null,
+      true,
     );
   });
 
@@ -362,7 +384,7 @@ describe("useTdp game context", () => {
     act(() => endpoint === "min" ? result.current.onAutoMinTdp(watts) : result.current.onAutoMaxTdp(watts));
     expect(result.current.tdp?.global_auto_config).toMatchObject({ min_tdp: minimum, max_tdp: maximum, initial_tdp: initial });
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(40, initial, "global", null, "100", minimum, maximum);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(40, initial, "global", null, "100", minimum, maximum, false);
   });
 
   it("preserves a charger-capable requested range and the stored initial TDP on battery", async () => {
@@ -371,7 +393,7 @@ describe("useTdp game context", () => {
     act(() => result.current.onAutoMinTdp(30));
     expect(result.current.tdp?.global_auto_config).toMatchObject({ min_tdp: 30, max_tdp: null, initial_tdp: 15 });
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(40, 15, "global", null, "100", 30, null);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(40, 15, "global", null, "100", 30, null, false);
   });
 
   it("returns the initial TDP to the player's value when the range widens again", async () => {
@@ -391,7 +413,7 @@ describe("useTdp game context", () => {
     await settle();
     act(() => result.current.onAutoTargetFps(57));
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 15, "global", null, "100", 10, 40);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 15, "global", null, "100", 10, 40, false);
   });
 
   it("keeps range and FPS edits made before React publishes the optimistic state", async () => {
@@ -404,7 +426,7 @@ describe("useTdp game context", () => {
     });
     expect(result.current.tdp?.global_auto_config).toMatchObject({ min_tdp: 10, max_tdp: 20, target_fps: 57 });
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 15, "global", null, "100", 10, 20);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 15, "global", null, "100", 10, 20, false);
   });
 
   it("cancels a pending Auto range edit when the running game changes", async () => {
@@ -416,7 +438,7 @@ describe("useTdp game context", () => {
     await settle();
     act(() => result.current.onAutoTargetFps(57));
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 15, "global", null, "200", null, null);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 15, "global", null, "200", null, null, false);
   });
 
   it("does not let an older Auto write response replace newer range intent", async () => {
@@ -430,7 +452,7 @@ describe("useTdp game context", () => {
     await act(async () => finishFirst(TDP_STATE));
     expect(result.current.tdp?.global_auto_config).toMatchObject({ min_tdp: 10, max_tdp: 20 });
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenLastCalledWith(40, 15, "global", null, "100", 10, 20);
+    expect(mocks.setAutoTdpConfig).toHaveBeenLastCalledWith(40, 15, "global", null, "100", 10, 20, false);
   });
 
   it.each([
@@ -459,8 +481,8 @@ describe("useTdp game context", () => {
     });
     await act(async () => vi.advanceTimersByTimeAsync(200));
     expect(mocks.setAutoTdpConfig).toHaveBeenCalledTimes(2);
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledWith(40, 15, "global", null, "100", 10, null);
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledWith(60, 15, "game", "100", "100", null, 20);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledWith(40, 15, "global", null, "100", 10, null, false);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledWith(60, 15, "game", "100", "100", null, 20, false);
     responses.refresh = () => {
       mocks.getTdpState.mockResolvedValue({
         ...TDP_STATE, follows_global: false, global_auto_config: globalConfig, auto_config: gameConfig,
@@ -486,7 +508,7 @@ describe("useTdp game context", () => {
     act(() => result.current.onAutoTargetFps(57));
     expect(result.current.tdp?.global_auto_config.initial_tdp).toBe(35);
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 35, "global", null, "100", null, null);
+    expect(mocks.setAutoTdpConfig).toHaveBeenCalledExactlyOnceWith(57, 35, "global", null, "100", null, null, false);
     mocks.getTdpState.mockResolvedValue({ ...TDP_STATE, on_ac: true, global_auto_config: { ...config, target_fps: 57 } });
     mocks.getPowerDraw.mockResolvedValue({ on_ac: true, ownership: {} });
     await act(async () => vi.advanceTimersByTimeAsync(1000));
@@ -530,7 +552,7 @@ describe("useTdp game context", () => {
     act(() => result.current.onScope("game"));
     act(() => result.current.onAutoTargetFps(57));
     await act(async () => vi.advanceTimersByTimeAsync(200));
-    expect(mocks.setAutoTdpConfig).toHaveBeenLastCalledWith(57, 12, "game", "100", "100", null, 20);
+    expect(mocks.setAutoTdpConfig).toHaveBeenLastCalledWith(57, 12, "game", "100", "100", null, 20, false);
     expect(result.current.tdp?.auto_config).toEqual(own);
     expect(mocks.setTdpFollowGlobal).not.toHaveBeenCalled();
     expect(result.current.tdp?.auto_config).toMatchObject({ target_fps: 57, initial_tdp: 12, max_tdp: 20 });

@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ owner: vi.fn(), game: vi.fn(), profile: vi.fn(), controls: vi.fn(), write: vi.fn(), enable: vi.fn(), diagnostic: vi.fn(), capabilities: vi.fn() }));
-vi.mock("../api", () => ({ getGamePowerOwner: mocks.owner }));
+const mocks = vi.hoisted(() => ({ owner: vi.fn(), game: vi.fn(), profile: vi.fn(), controls: vi.fn(), write: vi.fn(), enable: vi.fn(), diagnostic: vi.fn(), capabilities: vi.fn(), update: vi.fn(), syncProfile: vi.fn() }));
+vi.mock("../api", () => ({ getGamePowerOwner: mocks.owner, updateGameSteamSetting: mocks.update }));
 vi.mock("../tdp/runningGame", () => ({ readRunningGame: mocks.game }));
 vi.mock("./performanceSettingsRuntime", () => ({ createPerformanceSettingsDeps: () => ({ steamOs: mocks.capabilities }) }));
-vi.mock("./performanceSettings", () => ({ readPerformanceSettings: mocks.controls, writePerformanceSetting: mocks.write }));
-vi.mock("./performanceRuntime", () => ({ readSteamPerformanceProfile: mocks.profile, resolveSteamPerformanceStore: () => ({ SetGameSpecificProfileEnabled: mocks.enable }) }));
+vi.mock("./performanceSettings", () => ({ readPerformanceSettings: mocks.controls, writePerformanceSetting: mocks.write, steamFpsCapValue: (options: number[], target: number) => options.filter((value) => value > 0).sort((a, b) => a - b).find((value) => value >= target) ?? null }));
+vi.mock("./performanceRuntime", () => ({ readSteamPerformanceProfile: mocks.profile, resolveSteamPerformanceStore: () => ({ SetGameSpecificProfileEnabled: mocks.enable }), syncSteamPerformanceProfile: mocks.syncProfile }));
 vi.mock("./performanceDiagnostics", () => ({ recordSteamPerformanceDiagnostic: mocks.diagnostic }));
 import { startSteamPerformanceOwnership, runSteamPerformanceTransaction, reapplySteamPowerSettings, reapplyResetPowerSettings } from "./performanceOwnership";
 const game = { appid: "42", liveAppid: 42, name: "Game" };
@@ -88,6 +88,68 @@ describe("persistent Steam performance ownership", () => {
     stop = startSteamPerformanceOwnership(); await flush();
     expect(mocks.diagnostic).toHaveBeenCalledWith("control", { status: "ownership_unavailable" });
     await vi.advanceTimersByTimeAsync(2000); expect(mocks.write).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Auto-TDP Steam FPS cap", () => {
+  const capped = (state = {}) => ({
+    ...owned, owner: "pdc", explicit_owner: null, supported: false,
+    auto_fps_cap: { enabled: true, target_fps: 60 }, ...state,
+  });
+  const frameControls = () => [
+    { id: "disableFrameLimit", kind: "toggle", value: false },
+    { id: "appFrameRate", kind: "options", value: 30, options: [{ value: 30, label: "30" }, { value: 60, label: "60" }] },
+  ];
+
+  it("enables the game profile and applies the target FPS cap", async () => {
+    mocks.owner.mockResolvedValue(capped());
+    mocks.profile.mockReturnValueOnce("global").mockReturnValue("game");
+    mocks.controls.mockReturnValue(frameControls());
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(mocks.syncProfile).toHaveBeenCalledExactlyOnceWith("game", 42);
+    expect(mocks.write).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith(
+      { steamOs: mocks.capabilities }, { scope: "game", runningGameId: 42 }, "appFrameRate", 60,
+    );
+  });
+
+  it("turns off a disabled frame limiter before applying the cap", async () => {
+    mocks.owner.mockResolvedValue(capped());
+    mocks.controls.mockReturnValue([
+      { id: "disableFrameLimit", kind: "toggle", value: true },
+      { id: "appFrameRate", kind: "options", value: 30, options: [{ value: 30, label: "30" }, { value: 60, label: "60" }] },
+    ]);
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(mocks.write.mock.calls).toEqual([
+      [{ steamOs: mocks.capabilities }, { scope: "game", runningGameId: 42 }, "disableFrameLimit", false],
+      [{ steamOs: mocks.capabilities }, { scope: "game", runningGameId: 42 }, "appFrameRate", 60],
+    ]);
+  });
+
+  it("updates the stored ownership snapshot so reconciliation keeps the cap", async () => {
+    const state = { ...capped(), supported: true, explicit_owner: "pdc", revision: 1, steam_settings: { appFrameRate: 30 } };
+    mocks.owner.mockResolvedValue(state);
+    mocks.controls.mockReturnValue([
+      { id: "appFrameRate", kind: "options", value: 30, options: [{ value: 30, label: "30" }, { value: 60, label: "60" }] },
+    ]);
+    mocks.update.mockResolvedValue({ ...state, revision: 2, steam_settings: { appFrameRate: 60 } });
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(mocks.write).toHaveBeenCalledExactlyOnceWith(
+      { steamOs: mocks.capabilities }, { scope: "game", runningGameId: 42 }, "appFrameRate", 60,
+    );
+    expect(mocks.update).toHaveBeenCalledExactlyOnceWith("42", 1, "appFrameRate", 60);
+  });
+
+  it("does not switch profiles without explicit PDC ownership on supported devices", async () => {
+    mocks.owner.mockResolvedValue(capped({
+      supported: true, explicit_owner: null, owner: "pdc", steam_settings: {},
+    }));
+    mocks.profile.mockReturnValue("global");
+    stop = startSteamPerformanceOwnership(); await flush();
+    expect(mocks.syncProfile).not.toHaveBeenCalled();
+    expect(mocks.enable).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 });
 

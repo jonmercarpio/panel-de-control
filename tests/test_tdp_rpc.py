@@ -1225,6 +1225,7 @@ def test_auto_config_rpc_is_scoped_and_exposed_in_tdp_state(Plugin):
         "initial_tdp": 18,
         "min_tdp": None,
         "max_tdp": None,
+        "steam_fps_cap": False,
     }
     assert state["auto_config"] == {
         "enabled": False,
@@ -1232,7 +1233,20 @@ def test_auto_config_rpc_is_scoped_and_exposed_in_tdp_state(Plugin):
         "initial_tdp": 22,
         "min_tdp": None,
         "max_tdp": None,
+        "steam_fps_cap": False,
     }
+
+
+def test_auto_steam_fps_cap_rpc_is_optional_and_scoped(Plugin):
+    p = Plugin()
+    p._init()
+    p._set_current_appid("42")
+    state = asyncio.run(p.set_auto_tdp_config(60, 20, "game", "42", "42", None, None, True))
+    assert state["auto_config"]["steam_fps_cap"] is True
+    state = asyncio.run(p.set_auto_tdp_config(55, 20, "game", "42", "42"))
+    assert state["auto_config"]["steam_fps_cap"] is True
+    state = asyncio.run(p.set_auto_tdp_config(55, 20, "game", "42", "42", None, None, False))
+    assert state["auto_config"]["steam_fps_cap"] is False
 
 
 def test_auto_range_rpc_preserves_legacy_arguments_and_resets_explicit_null(Plugin):

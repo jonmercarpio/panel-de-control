@@ -524,6 +524,18 @@ def test_observations_continue_during_capability_loss_for_context_recovery(Plugi
     assert recovered["write_allowed"] is True
 
 
+def test_auto_fps_cap_state_follows_the_enabled_auto_tdp_target(Plugin):
+    plugin = Plugin()
+    plugin._init()
+    plugin._set_current_appid("42")
+    plugin._tdp_profiles.set_auto_config("global", 60, 15, steam_fps_cap=True)
+    assert plugin._game_power_owner_state()["auto_fps_cap"] == {"enabled": False, "target_fps": None}
+    plugin._tdp_profiles.set_auto_tdp("global", True)
+    assert plugin._game_power_owner_state()["auto_fps_cap"] == {"enabled": True, "target_fps": 60}
+    plugin._settings["eco_enabled"] = True
+    assert plugin._game_power_owner_state()["auto_fps_cap"] == {"enabled": False, "target_fps": None}
+
+
 def test_never_observed_unavailable_deck_keeps_legacy_permission(Plugin):
     plugin = Plugin()
     plugin._init()

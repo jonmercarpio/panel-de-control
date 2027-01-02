@@ -1762,6 +1762,8 @@ export const de: Record<string, string> = {
   "tdp.auto.scope.global": "Global",
   "tdp.auto.target.label": "Ziel-FPS",
   "tdp.auto.target.hint": "Stelle im Spiel dasselbe FPS-Limit ein.",
+  "tdp.auto.steam_fps_cap.label": "Steam-FPS-Limit",
+  "tdp.auto.steam_fps_cap.hint": "Aktiviert das Steam-Profil des Spiels und setzt dessen FPS-Limit auf das Ziel, solange Auto-TDP läuft.",
   "tdp.auto.initial.label": "Start-TDP",
   "tdp.auto.initial.label.level": "Anfangsstufe",
   "tdp.auto.range.title": "Automatischer Bereich",

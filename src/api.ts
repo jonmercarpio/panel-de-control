@@ -247,6 +247,7 @@ export interface AutoTdpConfig {
   initial_tdp: number;
   min_tdp: number | null;
   max_tdp: number | null;
+  steam_fps_cap: boolean;
 }
 
 export type AutoTdpMode = "warming" | "holding" | "optimizing" | "recovering" | "paused";
@@ -501,6 +502,7 @@ export interface GamePowerOwnerState {
   write_allowed: boolean;
   reason: string;
   steam_settings?: Record<string, number | boolean>;
+  auto_fps_cap?: { enabled: boolean; target_fps: number | null };
 }
 export interface GamePowerOwnerResult extends GamePowerOwnerState {
   ok: boolean;
@@ -595,6 +597,7 @@ export const setAutoTdpConfig = callable<[
   contextAppid: string | null,
   minTdp?: number | null,
   maxTdp?: number | null,
+  steamFpsCap?: boolean,
 ], TdpState>("set_auto_tdp_config");
 // Signals Steam/QAM visibility so Auto-TDP can hold its controller setpoint while
 // temporarily applying the device default within the user's automatic range.

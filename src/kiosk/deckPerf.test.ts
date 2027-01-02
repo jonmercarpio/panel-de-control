@@ -7,7 +7,7 @@ vi.mock("../components/AutoTdpNoticeModal", () => ({ openAutoTdpNoticeModal: vi.
 import type { TdpState } from "../api";
 import { createDeckPerf, type DeckPerfDeps } from "./deckPerf";
 
-const AUTO = { enabled: false, target_fps: 40, initial_tdp: 6, min_tdp: null, max_tdp: null };
+const AUTO = { enabled: false, target_fps: 40, initial_tdp: 6, min_tdp: null, max_tdp: null, steam_fps_cap: false };
 
 function tdpState(patch: Partial<TdpState> = {}): TdpState {
   return {

@@ -26,6 +26,7 @@ interface Props {
   onInitialTdp: (watts: number) => void;
   onMinTdp: (watts: number) => void;
   onMaxTdp: (watts: number) => void;
+  onSteamFpsCap: (enabled: boolean) => void;
   unit?: PowerUnit;
 }
 
@@ -79,6 +80,7 @@ export const AutoTdpCard: FC<Props> = ({
   onInitialTdp,
   onMinTdp,
   onMaxTdp,
+  onSteamFpsCap,
   unit = "W",
 }) => {
   const { t } = useI18n();
@@ -182,6 +184,14 @@ export const AutoTdpCard: FC<Props> = ({
                 bottomSeparator="none"
               />
             </div>
+
+            <ToggleField
+              label={t("tdp.auto.steam_fps_cap.label")}
+              description={t("tdp.auto.steam_fps_cap.hint")}
+              checked={config.steam_fps_cap}
+              onChange={onSteamFpsCap}
+              bottomSeparator="none"
+            />
 
             <div style={{
               minWidth: 0,

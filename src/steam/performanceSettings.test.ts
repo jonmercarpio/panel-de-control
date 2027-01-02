@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { steamRefreshRateForFps, readPerformanceSettings, writePerformanceSetting, PerformanceSettingsDeps, PerfSettingsStore } from "./performanceSettings";
+import { steamRefreshRateForFps, steamFpsCapValue, readPerformanceSettings, writePerformanceSetting, PerformanceSettingsDeps, PerfSettingsStore } from "./performanceSettings";
 
 import { resetSteamPerformanceDiagnostics, steamPerformanceDiagnostics } from "./performanceDiagnostics";
 
@@ -192,6 +192,15 @@ describe("Steam settings adapter", () => {
     Object.defineProperty(store, "msgLimits", { get() { throw new Error("unavailable"); } });
     expect(readPerformanceSettings(deps).map(c => c.id)).toEqual(["allowTearing", "variableResolution", "reset"]);
   });
+});
+
+it("picks the exact Steam FPS cap or the next higher offered limit", () => {
+  expect(steamFpsCapValue([0, 30, 40, 60], 60)).toBe(60);
+  expect(steamFpsCapValue([0, 30, 60, 40], 45)).toBe(60);
+  expect(steamFpsCapValue([30, 60], 20)).toBe(30);
+  expect(steamFpsCapValue([30, 60], 120)).toBeNull();
+  expect(steamFpsCapValue([0], 60)).toBeNull();
+  expect(steamFpsCapValue([30, 60], 0)).toBeNull();
 });
 
 it("matches Steam refresh multiples without inventing unsupported rates", () => {

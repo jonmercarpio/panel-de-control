@@ -4295,6 +4295,29 @@ class Plugin(AmbientRpc, HudV2Rpc):
         state = store.state()
         return state["observed"] or state["explicit_owner"] is not None
 
+    def _auto_steam_fps_cap_state(self):
+        appid = getattr(self, "_current_appid", None)
+        if appid is None:
+            return {"enabled": False, "target_fps": None}
+        try:
+            config = self._auto_config(appid)
+            enabled = bool(
+                config.get("enabled")
+                and config.get("steam_fps_cap")
+                and self._module_enabled("autoTdp")
+                and not self._settings.get("eco_enabled")
+                and self._firmware_mode() == _CUSTOM_MODE
+                and self._auto_tdp_supported()
+                and self._tdp_control_on()
+                and not self._steam_download_mode_active()
+            )
+        except Exception:  # noqa: BLE001
+            return {"enabled": False, "target_fps": None}
+        return {
+            "enabled": enabled,
+            "target_fps": int(config["target_fps"]) if enabled else None,
+        }
+
     def _game_power_owner_state(self):
         store = getattr(self, "_power_ownership", None)
         state = store.state() if store is not None else {
@@ -4312,7 +4335,8 @@ class Plugin(AmbientRpc, HudV2Rpc):
             else:
                 state.update(owner="pdc", write_allowed=True, reason="unsupported_ownership")
         return {**state, "supported": supported,
-                "reset_pending": getattr(self, "_game_power_reset", None) is not None}
+                "reset_pending": getattr(self, "_game_power_reset", None) is not None,
+                "auto_fps_cap": self._auto_steam_fps_cap_state()}
 
     def _game_power_write_allowed(self):
         return (
@@ -7459,6 +7483,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
         context_appid=_RPC_CONTEXT_UNSET,
         min_tdp=AUTO_RANGE_UNSET,
         max_tdp=AUTO_RANGE_UNSET,
+        steam_fps_cap=AUTO_RANGE_UNSET,
     ) -> dict:
         self._init()
         if (
@@ -7516,6 +7541,7 @@ class Plugin(AmbientRpc, HudV2Rpc):
             appid=appid,
             min_tdp=minimum,
             max_tdp=maximum,
+            steam_fps_cap=steam_fps_cap,
         )
         applies_to_current = (
             resolved == "global"

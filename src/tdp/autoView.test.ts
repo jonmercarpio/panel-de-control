@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { effectiveAutoRange, resolveAutoView } from "./autoView";
 
-const globalConfig = { enabled: false, target_fps: 40, initial_tdp: 15, min_tdp: null, max_tdp: null };
-const gameConfig = { enabled: true, target_fps: 60, initial_tdp: 22, min_tdp: null, max_tdp: null };
+const globalConfig = { enabled: false, target_fps: 40, initial_tdp: 15, min_tdp: null, max_tdp: null, steam_fps_cap: false };
+const gameConfig = { enabled: true, target_fps: 60, initial_tdp: 22, min_tdp: null, max_tdp: null, steam_fps_cap: false };
 const livePower = {
   auto_tdp: true,
   setpoint: 20,

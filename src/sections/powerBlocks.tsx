@@ -77,6 +77,7 @@ const AutoTdpBlock: FC = () => {
     onAutoInitialTdp,
     onAutoMinTdp,
     onAutoMaxTdp,
+    onAutoSteamFpsCap,
     autoTdpEnabled,
     monitorOnly,
   } = usePotencia();
@@ -97,6 +98,7 @@ const AutoTdpBlock: FC = () => {
       onInitialTdp={onAutoInitialTdp}
       onMinTdp={onAutoMinTdp}
       onMaxTdp={onAutoMaxTdp}
+      onSteamFpsCap={onAutoSteamFpsCap}
       unit={tdp.unit}
     />
   );

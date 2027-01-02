@@ -72,7 +72,7 @@ const armState = (gpu: number | null, watts = 3) => ({
     "10": { cpu_khz: [3_187_200], gpu_mhz: 680 },
   },
   learned: { enough: false },
-  global_auto_config: { enabled: false, target_fps: 40, initial_tdp: 6, min_tdp: null, max_tdp: null },
+  global_auto_config: { enabled: false, target_fps: 40, initial_tdp: 6, min_tdp: null, max_tdp: null, steam_fps_cap: false },
   auto_limits: { min: 1, default: 6, max: 10, max_ac: 10 },
   firmware_modes: [],
   ownership: {

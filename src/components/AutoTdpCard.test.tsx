@@ -4,7 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const captured = vi.hoisted(() => ({
-  toggle: null as Record<string, any> | null,
+  toggles: {} as Record<string, Record<string, any>>,
   sliders: {} as Record<string, Record<string, any>>,
 }));
 
@@ -15,7 +15,7 @@ vi.mock("@decky/ui", () => ({
     return <div>{props.label}</div>;
   },
   ToggleField: (props: Record<string, any>) => {
-    captured.toggle = props;
+    captured.toggles[String(props.label)] = props;
     return <div>{props.label}{props.description}</div>;
   },
 }));
@@ -37,6 +37,7 @@ const config: Props["config"] = {
   initial_tdp: 16,
   min_tdp: null,
   max_tdp: null,
+  steam_fps_cap: false,
 };
 const live: NonNullable<Props["live"]> = {
   state: "holding",
@@ -66,6 +67,7 @@ function renderCard(overrides: Partial<Props> = {}) {
     onInitialTdp: vi.fn(),
     onMinTdp: vi.fn(),
     onMaxTdp: vi.fn(),
+    onSteamFpsCap: vi.fn(),
     ...overrides,
   };
   return { props, ...render(<AutoTdpCard {...props} />) };
@@ -74,7 +76,7 @@ function renderCard(overrides: Partial<Props> = {}) {
 describe("AutoTdpCard", () => {
   afterEach(() => {
     cleanup();
-    captured.toggle = null;
+    for (const label of Object.keys(captured.toggles)) delete captured.toggles[label];
     for (const label of Object.keys(captured.sliders)) delete captured.sliders[label];
   });
 
@@ -86,7 +88,7 @@ describe("AutoTdpCard", () => {
       liveApplies: false,
     });
 
-    expect(captured.toggle?.checked).toBe(false);
+    expect(captured.toggles["tdp.auto.toggle"]?.checked).toBe(false);
     expect(captured.sliders).toEqual({});
     expect(screen.getByText("tdp.auto.experimental")).toBeTruthy();
     expect(screen.getByText("tdp.auto.scope.global")).toBeTruthy();
@@ -116,6 +118,18 @@ describe("AutoTdpCard", () => {
     });
     target.onChange(targetFps + 1);
     expect(onTargetFps).toHaveBeenCalledWith(targetFps + 1);
+  });
+
+  it("exposes the Steam FPS cap option and forwards edits", () => {
+    const onSteamFpsCap = vi.fn();
+    renderCard({ config: { ...config, steam_fps_cap: true }, onSteamFpsCap });
+
+    expect(captured.toggles["tdp.auto.steam_fps_cap.label"]).toMatchObject({
+      checked: true,
+      description: "tdp.auto.steam_fps_cap.hint",
+    });
+    captured.toggles["tdp.auto.steam_fps_cap.label"].onChange(false);
+    expect(onSteamFpsCap).toHaveBeenCalledWith(false);
   });
 
   it("keeps the requested range while clamping the live battery start", () => {
