@@ -183,6 +183,7 @@ describe("Auto-TDP Steam FPS cap", () => {
       gamescope_app_target_framerate: 30,
     });
     expect(mocks.diagnostic).toHaveBeenCalledWith("control", { status: "auto_fps_restored" });
+    expect(mocks.syncProfile).toHaveBeenLastCalledWith("global", 42);
   });
 
   it("restores the previous perf control FPS limit when the toggle turns off", async () => {

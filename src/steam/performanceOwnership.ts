@@ -274,7 +274,7 @@ async function restoreAutoFpsCap(
   for (const [id, value] of Object.entries(entry.ownershipPrevious)) {
     next = await rememberAutoSteamSetting(game, next, id, value);
   }
-  if (entry.profileWasGlobal && state.supported !== true) {
+  if (state.supported !== true) {
     syncSteamPerformanceProfile("global", game.liveAppid);
   }
   delete map[game.appid];
