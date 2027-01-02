@@ -1,4 +1,4 @@
-import { findModuleByExport, findModuleExport } from "@decky/ui";
+import { findModuleByExport, findModuleExport, findVar } from "@decky/ui";
 
 import { recordUiEvent } from "../system/uiEvents";
 
@@ -268,7 +268,7 @@ const storeProfileIds = (store: SteamPerformanceStore) => ({
 });
 
 const recordResolvedStore = (
-  source: "global" | "current_runtime" | "legacy_snapshot",
+  source: "global" | "current_runtime" | "scoped_var" | "legacy_snapshot",
 ): void => {
   recordSteamPerformanceDiagnostic("store", {
     status: "ready",
@@ -324,6 +324,14 @@ export function resolveSteamPerformanceStore(): SteamPerformanceStore | null {
     if (currentStore?.msgLimits) {
       recordResolvedStore("current_runtime");
       return currentStore;
+    }
+
+    const scopedStore = storeSingleton(
+      typeof findVar === "function" ? findVar(isStoreClass) : undefined,
+    );
+    if (scopedStore?.msgLimits) {
+      recordResolvedStore("scoped_var");
+      return scopedStore;
     }
 
     const Store = findModuleExport(isStoreClass) as SteamPerformanceStoreClass | undefined;

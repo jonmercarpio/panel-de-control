@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const discovery = vi.hoisted(() => ({ controls: {} as Record<string, unknown> }));
 vi.mock("@decky/ui", () => ({
-  findModuleByExport: () => discovery.controls, findModuleExport: () => undefined,
+  findModuleByExport: () => discovery.controls, findModuleExport: () => undefined, findVar: () => undefined,
   Focusable: ({children}: {children: import("react").ReactNode}) => <div>{children}</div>,
   PanelSectionRow: ({children}: {children: import("react").ReactNode}) => <div>{children}</div>,
 }));

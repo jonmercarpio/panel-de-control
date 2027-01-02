@@ -15,7 +15,7 @@ vi.mock("../system/collapseState", () => ({ isCollapsed: () => false, setCollaps
 vi.mock("../system/uiEvents", () => ({ recordUiEvent: vi.fn() }));
 vi.mock("../navigation/showModal", () => ({ showModal: (element: any) => { const dialog = render(element); dialog.rerender({ ...element, props: { ...element.props, closeModal: () => dialog.unmount() } }); } }));
 vi.mock("@decky/ui", () => ({
-  findModuleByExport: () => undefined, findModuleExport: () => undefined,
+  findModuleByExport: () => undefined, findModuleExport: () => undefined, findVar: () => undefined,
   Focusable: ({children}: any) => <div>{children}</div>, PanelSectionRow: ({children}: any) => <div>{children}</div>, ModalRoot: ({children}: any) => <div role="dialog">{children}</div>,
   DialogButton: ({children, onClick, disabled}: any) => <button onClick={onClick} disabled={disabled}>{children}</button>,
   DialogHeader: ({children}: any) => <div>{children}</div>, DialogBody: ({children}: any) => <div>{children}</div>,

@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const decky = vi.hoisted(() => ({
   findModuleByExport: vi.fn(),
   findModuleExport: vi.fn(),
+  findVar: vi.fn(),
 }));
 
 vi.mock("@decky/ui", () => decky);
@@ -34,6 +35,7 @@ describe("Steam performance runtime", () => {
     resetSteamPerformanceRuntimeCache();
     decky.findModuleByExport.mockReset();
     decky.findModuleExport.mockReset();
+    decky.findVar.mockReset();
     delete (window as Window & { SystemPerfStore?: unknown }).SystemPerfStore;
     delete (window as Window & { webpackChunksteamui?: unknown }).webpackChunksteamui;
   });
@@ -528,6 +530,27 @@ describe("Steam performance runtime", () => {
     expect(diagnostic("store")).toMatchObject({
       status: "ready",
       source: "legacy_snapshot",
+    });
+  });
+
+  it("hydrates the store from Steam's scoped module variables when no webpack runtime exists", () => {
+    const hydrated = { msgLimits: { disable_refresh_rate_management: true } };
+    class SteamPerfStore {
+      static Get() { return hydrated; }
+      SetVRREnabled() {}
+      SetSplitScalingScaler() {}
+      ResetCurrentPerfProfileSettings() {}
+    }
+    decky.findModuleExport.mockReturnValue(undefined);
+    decky.findVar.mockImplementation((predicate: (value: unknown) => boolean) => {
+      expect(predicate(SteamPerfStore)).toBe(true);
+      return SteamPerfStore;
+    });
+
+    expect(resolveSteamPerformanceStore()).toBe(hydrated);
+    expect(diagnostic("store")).toMatchObject({
+      status: "ready",
+      source: "scoped_var",
     });
   });
 

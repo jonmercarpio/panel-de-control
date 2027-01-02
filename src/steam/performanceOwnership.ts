@@ -114,6 +114,73 @@ async function rememberAutoSteamSetting(
   return state;
 }
 
+async function applyDirectClientFpsCap(
+  requirements: ReturnType<typeof createPerformanceSettingsDeps>,
+  game: { appid: string; liveAppid: number },
+  state: GamePowerOwnerState,
+  targetFps: number,
+  sameContext: () => boolean,
+  written: Set<string>,
+): Promise<{ state: GamePowerOwnerState; handled: boolean }> {
+  const settings = requirements.settings;
+  if (!settings) return { state, handled: false };
+  let enable: unknown;
+  let disable: unknown;
+  let current: unknown;
+  try {
+    enable = settings.get("gamescope_enable_app_target_framerate");
+    disable = settings.get("gamescope_disable_framelimit");
+    current = settings.get("gamescope_app_target_framerate");
+  } catch {
+    return { state, handled: false };
+  }
+  if (typeof enable !== "boolean" || typeof disable !== "boolean"
+    || typeof current !== "number" || !Number.isFinite(current)) {
+    return { state, handled: false };
+  }
+  let next = state;
+  if (enable !== true) {
+    if (!sameContext()) return { state: next, handled: true };
+    try {
+      settings.set("gamescope_enable_app_target_framerate", true);
+      recordSteamPerformanceDiagnostic("control", {
+        status: "auto_fps_request_sent", control_id: "gamescope_enable_app_target_framerate",
+      });
+    } catch {
+      recordSteamPerformanceDiagnostic("control", {
+        status: "auto_fps_write_failed", control_id: "gamescope_enable_app_target_framerate",
+      });
+    }
+  }
+  if (disable === true) {
+    if (!sameContext()) return { state: next, handled: true };
+    try {
+      settings.set("gamescope_disable_framelimit", false);
+      written.add("disableFrameLimit");
+      next = await rememberAutoSteamSetting(game, next, "disableFrameLimit", false);
+      recordSteamPerformanceDiagnostic("control", { status: "auto_fps_request_sent", control_id: "disableFrameLimit" });
+    } catch {
+      recordSteamPerformanceDiagnostic("control", { status: "auto_fps_write_failed", control_id: "disableFrameLimit" });
+    }
+  }
+  if (!sameContext()) return { state: next, handled: true };
+  if (current !== targetFps) {
+    try {
+      settings.set("gamescope_app_target_framerate", targetFps);
+      written.add("appFrameRate");
+      next = await rememberAutoSteamSetting(game, next, "appFrameRate", targetFps);
+      recordSteamPerformanceDiagnostic("control", {
+        status: "auto_fps_request_sent", control_id: "appFrameRate", target_fps: targetFps, value: targetFps,
+      });
+    } catch {
+      recordSteamPerformanceDiagnostic("control", { status: "auto_fps_write_failed", control_id: "appFrameRate" });
+    }
+  } else {
+    next = await rememberAutoSteamSetting(game, next, "appFrameRate", targetFps);
+  }
+  return { state: next, handled: true };
+}
+
 async function applyAutoFpsCap(
   requirements: ReturnType<typeof createPerformanceSettingsDeps>,
   game: { appid: string; liveAppid: number },
@@ -152,8 +219,13 @@ async function applyAutoFpsCap(
   }
   const frameRate = controls.find((control) => control.id === "appFrameRate" || control.id === "legacyFrameRate");
   if (!frameRate || frameRate.kind !== "options") {
-    recordSteamPerformanceDiagnostic("control", { status: "auto_fps_unavailable" });
-    return { state: next, written, profileRequested: false };
+    const direct = await applyDirectClientFpsCap(
+      requirements, game, next, cap.target_fps, sameContext, written,
+    );
+    if (!direct.handled) {
+      recordSteamPerformanceDiagnostic("control", { status: "auto_fps_unavailable" });
+    }
+    return { state: direct.state, written, profileRequested: false };
   }
   const target = steamFpsCapValue(frameRate.options.map((option) => option.value), cap.target_fps);
   if (target === null) {
